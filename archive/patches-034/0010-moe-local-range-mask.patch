@@ -1,0 +1,108 @@
+diff --git a/vllm_ascend/ops/triton/moe_local_range_mask.py b/vllm_ascend/ops/triton/moe_local_range_mask.py
+new file mode 100644
+--- /dev/null
++++ b/vllm_ascend/ops/triton/moe_local_range_mask.py
+@@ -0,0 +1,59 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Zero the router weights of experts outside this rank's contiguous range.
++
++The eager form, ``topk_weights.masked_fill((ids < lo) | (ids >= hi), 0)``,
++costs four AI_VECTOR_CORE kernels (Less, GreaterEqual, LogicalOr, MaskedFill)
++for a tensor of a few hundred elements, i.e. four launch overheads per layer.
++One kernel does the same work: measured 5.16 -> 1.31 us per call at 6 tokens
++and top-k 8 on 910B3, with a bit-identical result.
++"""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++# A single program sized from numel overflows UB during a prefill profile run
++# (4096 tokens x top-k 8 would need 384 KB of the 192 KB UB), so the work is
++# tiled. Decode batches stay at one program.
++MASK_BLOCK = 1024
++
++
++@triton.jit(do_not_specialize=["numel"])
++def _moe_local_range_mask_kernel(
++    weights,
++    expert_ids,
++    output,
++    numel,
++    FIRST_EXPERT: tl.constexpr,
++    LAST_EXPERT: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    valid = offsets < numel
++    expert = tl.load(expert_ids + offsets, valid, 0)
++    keep = (expert >= FIRST_EXPERT) & (expert < LAST_EXPERT)
++    weight = tl.load(weights + offsets, valid, 0.0)
++    tl.store(output + offsets, tl.where(keep, weight, 0.0), valid)
++
++
++def moe_local_range_mask(
++    topk_weights: torch.Tensor,
++    topk_ids: torch.Tensor,
++    first_expert: int,
++    last_expert: int,
++) -> torch.Tensor:
++    """Out-of-place like ``masked_fill``; both inputs must be contiguous."""
++    output = torch.empty_like(topk_weights)
++    numel = topk_weights.numel()
++    if numel:
++        block = min(MASK_BLOCK, triton.next_power_of_2(numel))
++        _moe_local_range_mask_kernel[(triton.cdiv(numel, block),)](
++            topk_weights,
++            topk_ids,
++            output,
++            numel,
++            FIRST_EXPERT=first_expert,
++            LAST_EXPERT=last_expert,
++            BLOCK=block,
++        )
++    return output
+--- a/vllm_ascend/ops/fused_moe/token_dispatcher.py
++++ b/vllm_ascend/ops/fused_moe/token_dispatcher.py
+@@ -28,6 +28,7 @@
+ import torch_npu
+ from vllm.config import get_current_vllm_config
+ from vllm.distributed.parallel_state import get_ep_group
++from vllm.triton_utils import HAS_TRITON
+ 
+ from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity
+@@ -49,6 +50,7 @@
+     MoETokenDispatchOutput,
+     TMoECombineMetadata,
+ )
++from vllm_ascend.ops.triton.moe_local_range_mask import moe_local_range_mask
+ from vllm_ascend.ops.fused_moe.moe_utils import async_all_to_all, gather_from_sequence_parallel_region
+ from vllm_ascend.quantization.quant_type import QuantType
+ from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg, get_dynamic_mx_quant_scale_alg
+@@ -508,11 +510,20 @@
+                 expert_map, first_expert_idx, last_expert_idx
+             ):
+                 # [MOE-MASK-RANGE][SAFE-L1] Range compare in the int32 domain.
+-                topk_weights = topk_weights.masked_fill(
+-                    (topk_ids < _i32_scalar(first_expert_idx, topk_ids.device))
+-                    | (topk_ids >= _i32_scalar(last_expert_idx, topk_ids.device)),
+-                    0.0,
+-                )
++                # One Triton kernel instead of Less|GreaterEqual|LogicalOr|
++                # MaskedFill: the tensor is only num_tokens x top_k, so the
++                # four launches cost more than the work (5.16 -> 1.31 us per
++                # call at 6 tokens, bit-identical; tools/bench_fusions.py).
++                if HAS_TRITON and topk_weights.is_contiguous() and topk_ids.is_contiguous():
++                    topk_weights = moe_local_range_mask(
++                        topk_weights, topk_ids, first_expert_idx, last_expert_idx
++                    )
++                else:
++                    topk_weights = topk_weights.masked_fill(
++                        (topk_ids < _i32_scalar(first_expert_idx, topk_ids.device))
++                        | (topk_ids >= _i32_scalar(last_expert_idx, topk_ids.device)),
++                        0.0,
++                    )
+             else:
+                 mask = expert_map[topk_ids] != -1
+                 topk_weights = topk_weights * mask

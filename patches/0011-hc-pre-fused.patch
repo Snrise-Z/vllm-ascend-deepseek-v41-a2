@@ -1,8 +1,8 @@
 diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
-index 8f1e359c4..590648ae6 100644
+index 055094276..a0d767d7d 100644
 --- a/vllm_ascend/envs.py
 +++ b/vllm_ascend/envs.py
-@@ -137,6 +137,11 @@ env_variables: dict[str, Callable[[], Any]] = {
+@@ -117,6 +117,11 @@ env_variables: dict[str, Callable[[], Any]] = {
      # weight on every rank. Same per-element arithmetic, lower HBM footprint.
      # Not sensitive.
      "VLLM_ASCEND_V41_ENGRAM_WKV_TP": lambda: _v41_binary_env("VLLM_ASCEND_V41_ENGRAM_WKV_TP"),
@@ -15,7 +15,7 @@ index 8f1e359c4..590648ae6 100644
  
  # end-env-vars-definition
 diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
-index b2064b115..f9ecec12b 100644
+index 8357ebf7f..1fe584e28 100644
 --- a/vllm_ascend/models/deepseek_v41/model.py
 +++ b/vllm_ascend/models/deepseek_v41/model.py
 @@ -83,6 +83,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
@@ -26,7 +26,7 @@ index b2064b115..f9ecec12b 100644
  from vllm_ascend.ops.triton.mul_add import muls_add_triton
  from vllm_ascend.utils import (
      get_rotation_path,
-@@ -1079,6 +1080,34 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1075,6 +1076,34 @@ class DeepseekV41DecoderLayer(nn.Module):
              hc_eps=self.hc_eps,
          )
  
@@ -61,7 +61,7 @@ index b2064b115..f9ecec12b 100644
      def hc_post(self, x, residual, post, comb):
          return torch.ops._C_ascend.npu_hc_post(
              x.unsqueeze(0),
-@@ -1091,14 +1120,14 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1087,14 +1116,14 @@ class DeepseekV41DecoderLayer(nn.Module):
          """Project the attention input and write this layer's cache only."""
          assert not self.use_sequence_parallel and self.prefill_context_parallel_size == 1
          del positions, input_ids
@@ -78,7 +78,7 @@ index b2064b115..f9ecec12b 100644
          self.self_attn.write_kv(x)
  
      def forward(
-@@ -1111,14 +1140,14 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1107,14 +1136,14 @@ class DeepseekV41DecoderLayer(nn.Module):
      ):
          use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
          residual = hidden_states
@@ -95,7 +95,7 @@ index b2064b115..f9ecec12b 100644
          if use_sequence_parallel:
              x = sp_all_gather(x)[: positions.shape[0]]
          x = self.self_attn(positions, x, llama_4_scaling)
-@@ -1127,14 +1156,14 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1123,14 +1152,14 @@ class DeepseekV41DecoderLayer(nn.Module):
          hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
  
          residual = hidden_states

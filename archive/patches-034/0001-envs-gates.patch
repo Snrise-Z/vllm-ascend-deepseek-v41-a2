@@ -1,0 +1,42 @@
+diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
+index a81b8b75a..0adb90467 100644
+--- a/vllm_ascend/envs.py
++++ b/vllm_ascend/envs.py
+@@ -48,6 +48,13 @@ def _bool_env(name: str, default: bool) -> bool:
+ # begin-env-vars-definition
+ 
+ 
++def _strict_binary_env(name: str, default: str = "0") -> bool:
++    value = os.getenv(name, default)
++    if value not in {"0", "1"}:
++        raise ValueError(f"{name} must be either '0' or '1', got {value!r}")
++    return value == "1"
++
++
+ env_variables: dict[str, Callable[[], Any]] = {
+     # max compile thread number for package building. Usually, it is set to
+     # the number of CPU cores. If not set, the default value is None, which
+@@ -90,6 +97,23 @@ env_variables: dict[str, Callable[[], Any]] = {
+     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
+     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
+     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
++    # Experimental DSA RoPE cached lookup: index_select into resident buffers.
++    # Default: 0 (disabled); valid values: 0 or 1. Not sensitive.
++    "VLLM_ASCEND_ROPE_INDEX_SELECT": lambda: _strict_binary_env("VLLM_ASCEND_ROPE_INDEX_SELECT"),
++    # Build the V4.1 packed-cache slot mapping with the single-launch Triton
++    # kernel instead of the eager ~100-op chain.
++    "VLLM_ASCEND_V41_TRITON_SLOT_MAPPING": lambda: _strict_binary_env(
++        "VLLM_ASCEND_V41_TRITON_SLOT_MAPPING"
++    ),
++    # Replace `expert_map[topk_ids] != -1` with a contiguous-range compare when
++    # the expert map is a standard linear EP placement.
++    "VLLM_ASCEND_V41_MOE_MASK_RANGE": lambda: _strict_binary_env("VLLM_ASCEND_V41_MOE_MASK_RANGE"),
++    # Run the unfiltered position TopK (mode 3) on every indexer layer.
++    "VLLM_ASCEND_V41_QLI_NO_CANDIDATE": lambda: _strict_binary_env("VLLM_ASCEND_V41_QLI_NO_CANDIDATE"),
++    # Shard the Engram gate `wkv` projection across TP ranks along the output
++    # dimension and all-gather the result. Frees ~275 MB per rank per engram
++    # slot; arithmetic is unchanged (one matmul per output element).
++    "VLLM_ASCEND_V41_ENGRAM_WKV_TP": lambda: _strict_binary_env("VLLM_ASCEND_V41_ENGRAM_WKV_TP"),
+ }
+ 
+ # end-env-vars-definition

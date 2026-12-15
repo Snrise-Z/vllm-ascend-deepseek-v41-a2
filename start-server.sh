@@ -71,8 +71,12 @@ esac
 SRC_DIR="${SRC_DIR:-${BASE_TREE:-$HERE/tree}}"
 # PGO 版 libpython（见 README §5）。路径来自 base.conf 的 BASE_PGO_SO_REL；
 # 落点由 base_pgo_dest 探测镜像决定，不再写死 python 版本号。
-PGO_SO="${PGO_SO:-}"
-[ -n "$PGO_SO" ] || [ -z "${BASE_PGO_SO_REL:-}" ] || PGO_SO="$HERE/$BASE_PGO_SO_REL"
+case "${PGO:-}" in
+  '') PGO_SO="${PGO_SO:-}" ;;
+  0) PGO_SO="" ;;
+  1) PGO_SO="${PGO_SO:-${BASE_PGO_SO:?请指定 PGO_SO 或配置 BASE_PGO_SO_REL}}" ;;
+  *) echo "FATAL: PGO=$PGO（应为 0/1）" >&2; exit 2 ;;
+esac
 LOG_DIR="${LOG_DIR:-$HERE/runtime/$(hostname -s)/$NAME}"
 IMAGE="$IMAGE"; export IMAGE MODEL
 
@@ -88,20 +92,13 @@ source "$HERE/kv_offload.sh"
 CUDAGRAPH_SIZES="${CUDAGRAPH_SIZES:-1,2,4,8,16,24,30,32,40,48,54,56,64,72,78,80,88,96,102,104,112,120,126,128,136,144,150,152,160,168,174,176,184,192}"
 
 # 性能 gate，**全部是"静默失效"型**：不传服务照常起，只是白丢收益，日志不报错。
-# 长上下文 Agent 默认保留两级候选（QLI_NO_CANDIDATE=0），其余融合/元数据 gate
-# 默认开启；每个 gate 都在 import 期读取并固化进图，只能重启切换。
 PASSTHRU_ENVS_STR="${PASSTHRU_ENVS_STR:-\
 -e VLLM_ASCEND_V41_TRITON_SLOT_MAPPING=1 \
--e VLLM_ASCEND_ROPE_INDEX_SELECT=1 \
--e VLLM_ASCEND_V41_MOE_MASK_RANGE=1 \
--e VLLM_ASCEND_V41_QLI_NO_CANDIDATE=0 \
 -e VLLM_ASCEND_V41_ENGRAM_WKV_TP=1 \
--e VLLM_ASCEND_V41_ENGRAM_GATHER_MERGE=1 \
 -e VLLM_ASCEND_V41_HC_PRE_FUSED=1 \
 -e VLLM_ASCEND_V41_HC_SEAM_FUSED=1 \
 -e VLLM_ASCEND_V41_HC_SEAM_OVERLAP=1 \
 -e VLLM_ASCEND_V41_FUSED_NORM_QUANT=1 \
--e VLLM_ASCEND_V41_DSPARK_INPLACE_METADATA=1 \
 -e HCCL_OP_EXPANSION_MODE=AIV}"
 
 # 最后一行的 HCCL_OP_EXPANSION_MODE=AIV 不是 VLLM_ASCEND_* gate，不受下面那道

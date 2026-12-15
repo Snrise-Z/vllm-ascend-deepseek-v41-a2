@@ -131,10 +131,10 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `BLOCK` | 128 | prefix cache 块粒度 |
 | `SPEC_TOKENS` | 5 | DSpark MTP 步长（需为 5 的整数倍，10 实测更差） |
 | `CUDAGRAPH_SIZES` | 34 桶 | 上游 27 桶 + 补 7 个 `6N`，防止 draft 退回 eager |
-| `PGO_SO` / `PGO` | 开启 | PGO 版 `libpython3.12.so.1.0`（3.12.13），设 `PGO=0` 关闭 |
+| `PGO_SO` / `PGO` | 关闭 | 设 `PGO=1` 使用基座配置的 PGO 库，或用 `PGO_SO` 指定库路径 |
 | `KV_OFFLOAD` | 0 | 设 `1` 启用 Memcache 外部 KV 池（`KV_DRAM_GB` 控制每 rank DRAM GB 数，默认 16，整机 128 GiB） |
 | `MULTISTREAM_SHARED_EXPERT` | 1 | 共享专家多流（与 fused MC2 互斥） |
-| `PASSTHRU_ENVS_STR` | 10 个开启 gate + QLI=0 + AIV | 覆盖会整串替换；仅追加时请保留默认 gate 串与 `HCCL_OP_EXPANSION_MODE=AIV` |
+| `PASSTHRU_ENVS_STR` | 6 个开启 gate + AIV | 覆盖会整串替换；仅追加时请保留默认 gate 串与 `HCCL_OP_EXPANSION_MODE=AIV` |
 
 默认 `--additional-config` 与长上下文 Agent 实测配置一致：
 `enable_shared_expert_dp=false`、`multistream_overlap_shared_expert=true`、
@@ -148,7 +148,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 
 ## 5. PGO 与 KV 外部池
 
-- **PGO libpython**：默认读取 `base.conf` 中的 `BASE_PGO_SO_REL`（指向仓库外 `3.12.13` 产物），挂载落点由 `base_pgo_dest` 从镜像实时探测（`/usr/local/python3.12.13/lib/libpython3.12.so.1.0`）。无 PGO 产物时传 `PGO=0`。
+- **PGO libpython**：默认使用镜像自带的 Python。`PGO=1` 时从 `base.conf` 的 `BASE_PGO_SO_REL` 读取库路径，`PGO_SO` 可单独指定外部库，挂载落点由 `base_pgo_dest` 从镜像实时探测。`PGO=0` 强制关闭挂载。
 - **KV 外部池（`KV_OFFLOAD=1`）**：使用 `AscendStoreConnector` + `memcache_hybrid 1.3.1`（`host_shm`），自动拉起配套 `*-mmc-meta` 容器（端口 `5100/6100/8100`）。
   - 切换权重或升级镜像版本重启前，需先清理旧 meta 容器：`docker rm -f <NAME>-mmc-meta`。
   - 验证命令：
@@ -164,20 +164,14 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 
 ```text
 VLLM_ASCEND_V41_TRITON_SLOT_MAPPING=1       单 launch Triton 槽位映射
-VLLM_ASCEND_ROPE_INDEX_SELECT=1             cos/sin 走 index_select
-VLLM_ASCEND_V41_MOE_MASK_RANGE=1            连续 expert 区间比较
 VLLM_ASCEND_V41_ENGRAM_WKV_TP=1             engram wkv 按输出维 TP 分片（每卡省 ~550 MB 换 KV）
-VLLM_ASCEND_V41_ENGRAM_GATHER_MERGE=1       两个 Engram slot 合并为一次 TP head all-gather
 VLLM_ASCEND_V41_HC_PRE_FUSED=1              mHC pre-gate + input RMSNorm 融合
 VLLM_ASCEND_V41_HC_SEAM_FUSED=1             HcPost + carried collapse + RMSNorm 融合
 VLLM_ASCEND_V41_HC_SEAM_OVERLAP=1           下一子层 mHC gate projection 辅助流重叠
 VLLM_ASCEND_V41_FUSED_NORM_QUANT=1          W8A8 q_norm + dynamic quant 融合并复用给 indexer
-VLLM_ASCEND_V41_DSPARK_INPLACE_METADATA=1   DSpark metadata 在 FULL graph 内原地更新
-VLLM_ASCEND_V41_QLI_NO_CANDIDATE=0          保留两级候选路径（长上下文 Agent 默认）
 ```
 
-实验开关 `REPLICATE_EMBEDDINGS`、`DSPARK_REPLICATE_MAIN_PROJ`、`ASYNC_METADATA`、
-`CPU_BINDING_NUMA_LOCAL` 默认均为 `0`。`HCCL_OP_EXPANSION_MODE=AIV` 与上述 gate 一并注入。
+稀疏索引使用上游两级候选路径。`HCCL_OP_EXPANSION_MODE=AIV` 与上述 gate 一并注入。
 AIV 在单机对称 8 卡、非确定性模式下生效；开启 `HCCL_DETERMINISTIC=true` 时会被压掉。
 
 ---
@@ -203,22 +197,15 @@ curl -s http://127.0.0.1:8100/metrics | grep '^memcache_total_capacity_bytes'
 
 ## 8. 补丁清单
 
-`series.conf` 包含 **13 个 `vllm-ascend` 补丁 + 1 个 `vllm` 侧补丁**：
+`series.conf` 列出 **6 个 `vllm-ascend` 补丁**，启动脚本另行应用 **1 个 `vllm` 侧补丁**：
 
 | 补丁 | 作用 |
 |---|---|
 | `0001-envs-gates.patch` | 在 `envs.py` 中自带 `_v41_binary_env()` 并定义性能 gate |
-| `0002-dsa-v41.patch` | `attention/dsa_v41.py`：`_sentinel`/配置缓存、`where(out=)` 原地写回、Triton 槽位映射、QLI no-candidate、槽位链复用 |
-| `0004-model-opts.patch` | `engram/layer.py`（wkv TP 分片）、`indexer.py`（QLI）、`model.py`（wkv 镜像）、`token_dispatcher.py`（mask-range）、`rope_dsv4.py`（index_select） |
+| `0002-dsa-v41.patch` | `attention/dsa_v41.py`：`_sentinel`/配置缓存、`where(out=)` 原地写回、Triton 槽位映射、槽位链复用 |
 | `0005-packed-cache-slot-mapping-scalar.patch` | `ops/triton/packed_cache_slot_mapping.py`：int32 + 移位/掩码规避 A2 标量 64 位软除法瓶颈 |
-| `0007-upstream-21183-dsv41-swa-cache-fusion.patch` | KV RMSNorm + 交错 RoPE + paged-cache 写入三合一 Triton 核 |
-| `0008-wo-a-2d-nz-fix.patch` | `weight_nz_mode=2` 下 BF16 `wo_a` 保持 2D，规避 NZ 5D 错误 |
-| `0009-engram-rotated-gate-a2.patch` | A2 启用纯 Triton Engram rotated gate |
-| `0010-moe-local-range-mask.patch` | MoE 本地专家区间掩码合并为单个 Triton 核 |
+| `0006-engram-wkv-tp.patch` | Engram WKV 权重按输出维 TP 分片，加载时分片、前向时聚合 |
 | `0011-hc-pre-fused.patch` | `HcPre + input RMSNorm` 两个 Triton 核融合，decode batch 优先、大批量回退 |
-| `0012-worker-gc-freeze.patch` | warmup 后冻结 worker GC heap，避免推理期扫描权重/KV/图对象 |
-| `0013-seq-lens-vectorize.patch` | `_update_seq_lens_cpu` 标量循环改为 numpy 批量写 |
-| `0014-dspark-inplace-metadata.patch` | DSpark metadata 在 FULL graph 内原地更新，并合并 Engram TP head gather |
 | `0015-fusion-upper-bound.patch` | mHC seam 融合与辅助流重叠、W8A8 `q_norm + dynamic quant` 融合及 indexer 量化复用 |
 | `vllm.patch` | `vllm/tokenizers/deepseek_v41_encoding.py`：控制 token 逃逸防护 |
 

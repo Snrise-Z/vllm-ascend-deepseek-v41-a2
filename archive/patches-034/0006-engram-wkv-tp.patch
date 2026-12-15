@@ -1,0 +1,116 @@
+diff --git a/vllm_ascend/models/deepseek_v41/engram/layer.py b/vllm_ascend/models/deepseek_v41/engram/layer.py
+index 9b5a12b7a..8a049d1ba 100644
+--- a/vllm_ascend/models/deepseek_v41/engram/layer.py
++++ b/vllm_ascend/models/deepseek_v41/engram/layer.py
+@@ -8,8 +8,15 @@
+ 
+ import torch
+ from torch import nn
++from vllm.distributed import (
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++    get_tp_group,
++)
+ from vllm.model_executor.layers.linear import ReplicatedLinear
+ 
++from vllm_ascend import envs
++
+ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+ from vllm_ascend.ops.triton.engram_gate import fused_engram_gate
+ from vllm_ascend.ops.triton.engram_gate_a3 import fused_engram_gate_a3
+@@ -25,14 +32,36 @@ class AscendEngram(nn.Module):
+         self.dim = config.hidden_size
+         self.hc_mult = config.hc_mult
+         self.eps = config.rms_norm_eps
+-        self.wkv = ReplicatedLinear(
+-            (config.engram_max_ngram_size - 1) * config.engram_n_heads * config.engram_head_dim,
+-            (self.hc_mult + 1) * self.dim,
+-            bias=False,
+-            quant_config=quant_config,
+-            prefix=f"{prefix}.wkv",
+-            return_bias=False,
+-        )
++        wkv_in = (config.engram_max_ngram_size - 1) * config.engram_n_heads * config.engram_head_dim
++        wkv_out = (self.hc_mult + 1) * self.dim
++        if envs.VLLM_ASCEND_V41_ENGRAM_WKV_TP:
++            # [ENGRAM-WKV-TP] The gate projection is [25600, 6144] bf16 =
++            # 314.6 MB and every rank used to hold a full replica. Sharding it
++            # along the output dimension keeps each output element produced by
++            # exactly one matmul -- same arithmetic, not a different reduction
++            # order -- and frees ~275 MB per rank per engram slot for KV
++            # blocks. The shard is all-gathered back to full width in forward.
++            tp_size = get_tensor_model_parallel_world_size()
++            assert wkv_out % tp_size == 0, f"engram wkv out {wkv_out} is not divisible by TP {tp_size}"
++            self._wkv_tp = tp_size
++            self._wkv_shard = wkv_out // tp_size
++            self._wkv_rank = get_tensor_model_parallel_rank()
++            # The checkpoint tensor is BF16 with no quantisation scales, so a
++            # plain Linear is enough; ReplicatedLinear would only add a TP-aware
++            # loader that we bypass (see the loader hook in model.py).
++            self.wkv = nn.Linear(wkv_in, self._wkv_shard, bias=False, dtype=torch.bfloat16)
++        else:
++            self._wkv_tp = 1
++            self._wkv_shard = wkv_out
++            self._wkv_rank = 0
++            self.wkv = ReplicatedLinear(
++                wkv_in,
++                wkv_out,
++                bias=False,
++                quant_config=quant_config,
++                prefix=f"{prefix}.wkv",
++                return_bias=False,
++            )
+         self.q_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
+         self.k_weight = nn.Parameter(torch.empty(self.hc_mult, self.dim, dtype=torch.bfloat16))
+ 
+@@ -44,6 +73,10 @@ class AscendEngram(nn.Module):
+         rotation: torch.Tensor | None,
+     ) -> torch.Tensor:
+         kv = self.wkv(rows)
++        if self._wkv_tp > 1:
++            # Output-dimension shard -> full width. Every element still comes
++            # from a single matmul, so this is bit-identical to the replica path.
++            kv = get_tp_group().all_gather(kv, dim=-1)
+         if hidden_states.device.type == "npu":
+             profile = get_current_hardware_profile()
+             if rotation is None and profile.supports(HardwareCapability.ENGRAM_UNROTATED_GATE):
+diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
+index 936ed0296..8357ebf7f 100644
+--- a/vllm_ascend/models/deepseek_v41/model.py
++++ b/vllm_ascend/models/deepseek_v41/model.py
+@@ -63,6 +63,7 @@ from vllm.platforms import current_platform
+ from vllm.sequence import IntermediateTensors
+ from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+ 
++from vllm_ascend import envs as ascend_envs
+ from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.ascend_forward_context import MoECommType, select_moe_comm_method
+ from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
+@@ -2228,12 +2229,26 @@ class AscendDeepseekV41LLMForCausalLM(nn.Module, DeepseekV41MixtureOfExperts, Su
+             marker in name for marker in cls._DEFERRED_WEIGHT_MARKERS
+         )
+ 
++    @staticmethod
++    def _shard_engram_wkv(name: str, tensor: torch.Tensor) -> tuple[str, torch.Tensor]:
++        """Take this rank's output-dimension rows of an Engram `wkv` weight."""
++        if not ascend_envs.VLLM_ASCEND_V41_ENGRAM_WKV_TP or not name.endswith(".engram.wkv.weight"):
++            return name, tensor
++        shard = tensor.shape[0] // get_tensor_model_parallel_world_size()
++        rank = get_tensor_model_parallel_rank()
++        return name, tensor[rank * shard : (rank + 1) * shard].contiguous()
++
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+         if not self.model.has_engram:
+             return self._load_model_weights((name, tensor) for name, tensor in weights if ".engram." not in name)
+         try:
++            # [ENGRAM-WKV-TP] The gate projection is sharded along its output
++            # dimension, so each rank takes its own row block of the checkpoint
++            # tensor. Slicing here keeps the plain nn.Linear loader untouched.
+             loaded = self._load_model_weights(
+-                (name, tensor) for name, tensor in weights if self._is_milestone_weight(name)
++                self._shard_engram_wkv(name, tensor)
++                for name, tensor in weights
++                if self._is_milestone_weight(name)
+             )
+         except EngramSharedLoadError as load_error:
+             # Every rank in the sharing group observed the error before this

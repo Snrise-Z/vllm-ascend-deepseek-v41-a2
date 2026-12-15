@@ -1,5 +1,5 @@
 diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
-index 310cd46..2356fe7 100644
+index 10a12b411..011af2b4e 100644
 --- a/vllm_ascend/attention/dsa_v41.py
 +++ b/vllm_ascend/attention/dsa_v41.py
 @@ -29,6 +29,7 @@ from vllm.v1.attention.backend import (
@@ -10,15 +10,6 @@ index 310cd46..2356fe7 100644
  from vllm_ascend.ascend_config import get_ascend_config
  from vllm_ascend.attention.dsa_v1 import (
      AscendDSABackend,
-@@ -719,7 +720,7 @@ class AscendDSAV41Impl:
-             shared.topk_indices[: selected.shape[0]].fill_(-1)
-         elif not getattr(attn, "uses_a5_packed_cache", False):
-             shared.topk_indices[: selected.shape[0]].copy_(selected)
--        if self.role.is_candidate_source:
-+        if self.role.is_candidate_source and not envs.VLLM_ASCEND_V41_QLI_NO_CANDIDATE:
-             shared.candidates[: candidates.shape[0]].copy_(candidates)
-         return shared.topk_indices[:num_tokens]
- 
 @@ -911,6 +912,23 @@ class AscendDSAV41MetadataBuilder(AttentionMetadataBuilder[AscendDSAV41Metadata]
          text_config = vllm_config.model_config.hf_text_config
          window_size = int(_config_value(text_config, "sliding_window", 0))

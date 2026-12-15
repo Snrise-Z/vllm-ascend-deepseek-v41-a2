@@ -64,10 +64,9 @@ CANN `9.3.0`、python `3.12.13`。默认启用 Model Runner V2。
 | `start-server.sh` | 起服脚本，唯一的执行入口（488 行） |
 | `series.conf` | 补丁序列声明，`start-server.sh` 按行读取并顺序 apply |
 | `patches/0*.patch` | vllm-ascend 侧性能/功能优化，**默认启用** |
-| `patches/1*.patch` | vllm-ascend 侧 KV offload 相关，只有挂 `--kv-transfer-config` 时需要 |
+| `archive/` | 不参与默认构建的补丁与独立实验序列，恢复前先核对基座与依赖 |
 | `vllm.patch` | vllm 侧补丁（1 文件，prompt 编码两个缺陷） |
 | `tests/` | 回归用例（见 §2.3） |
-| `legacy/` | 旧的单个大补丁 `vllm-ascend.monolithic.patch`（796 行），**仅供回退**，正常流程不读 |
 | `tree/`、`tree-v0300/`、`tree-v0320/` | ← 运行期产物，`.gitignore` 排除。从镜像里取出的源码树 + 打完补丁的结果，目录名由 `base.conf` 的 `BASE_TREE_DIR` 按基座分家 |
 | `runtime/` | ← 运行期产物，`.gitignore` 排除。日志/plog/npulog/编译缓存，按 `<hostname>/<NAME>` 隔离 |
 
@@ -80,31 +79,17 @@ CANN `9.3.0`、python `3.12.13`。默认启用 Model Runner V2。
 
 ### 2.2 每个 patch 的职责
 
-分成 `0xxx`（性能/功能）和 `1xxx`（KV offload）两层，**目的是升级基线时能只重做
-受影响的那层**。
-
 | Patch | 文件数 | 改动量 | 职责 | 默认 |
 |---|---|---|---|---|
-| `0001-envs-gates.patch` | 1 | +39/−0 | 在 `vllm_ascend/envs.py` 定义 `_v41_binary_env` 和基础性能 gate（后续补丁继续追加融合/DSpark gate）。**没有它其余 gate 不生效** | 启用 |
-| `0002-dsa-v41.patch` | 1 | +174/−51 | `attention/dsa_v41.py`。V2 主路径：`_sentinel`/`_build_consts` 记忆化、`where(out=)` 原地写回、Triton 槽位映射、QLI no-candidate、槽位链组内复用 | 启用 |
-| `0003-dsa-v1-o-proj-2d.patch` | 1 | +37/−1 | `attention/dsa_v1.py`。`wo_a` 退化 batch matmul → 2D matmul | v0320 启用；v0.34 由上游内置 |
-| `0004-model-opts.patch` | 5 | +172/−12 | 模型侧五项：`engram/layer.py`（wkv TP 分片）、`indexer.py`（QLI）、`model.py`（wkv 分片镜像）、`fused_moe/token_dispatcher.py`（mask-range）、`ops/rope_dsv4.py`（index_select） | 启用 |
+| `0001-envs-gates.patch` | 1 | +27/−0 | 在 `vllm_ascend/envs.py` 定义 `_v41_binary_env` 和基础性能 gate（后续补丁继续追加融合 gate）。**没有它其余 gate 不生效** | 启用 |
+| `0002-dsa-v41.patch` | 1 | +183/−59 | `attention/dsa_v41.py`。V2 主路径：`_sentinel`/`_build_consts` 记忆化、`where(out=)` 原地写回、Triton 槽位映射、槽位链组内复用 | 启用 |
 | `0005-packed-cache-slot-mapping-scalar.patch` | 1 | +46/−7 | `ops/triton/packed_cache_slot_mapping.py`。A2 的 AIV 标量单元用软件模拟 64 位整数除法，而这个内核只搬几百字节却 89% 时间在标量管线。改为 int32 计算 + 2 的幂 page 用移位/掩码（page 96/100 保留除法路径，由 constexpr `POW2_PAGE` 门控） | 启用 |
-| `0007-upstream-21183-dsv41-swa-cache-fusion.patch` | 3 | +217/−10 | `attention/dsa_v41.py` + `ops/triton/dsv41_swa_cache.py`：KV RMSNorm + 交错 RoPE + paged-cache 写入三合一 | 启用 |
-| `0008-wo-a-2d-nz-fix.patch` | 1 | +31/−3 | `ops/linear.py`：`weight_nz_mode=2` 下 BF16 `wo_a` 保持 2D | 启用 |
-| `0009-engram-rotated-gate-a2.patch` | 1 | +7/−0 | A2 启用纯 Triton Engram rotated gate | 启用 |
-| `0010-moe-local-range-mask.patch` | 2 | +75/−5 | MoE 本地专家区间掩码合并为单个 Triton 核 | 启用 |
+| `0006-engram-wkv-tp.patch` | 2 | +57/−9 | Engram WKV 分片与加载；`model.py` 引入后续融合补丁使用的 `ascend_envs` | 启用 |
 | `0011-hc-pre-fused.patch` | 3 | +368/−6 | `HcPre + input RMSNorm` 两个 Triton 核；<=64 token 融合、大 batch 回退 | 启用 |
-| `0012-worker-gc-freeze.patch` | 1 | +12/−0 | warmup 后冻结 worker GC heap | 启用 |
-| `0013-seq-lens-vectorize.patch` | 1 | +30/−7 | `_update_seq_lens_cpu` 标量循环改成 numpy 批量写 | 启用 |
-| `0014-dspark-inplace-metadata.patch` | 13 | +530/−60 | DSpark metadata 在 FULL graph 内原地更新，并合并 Engram TP head gather | 启用 |
-| `0015-fusion-upper-bound.patch` | 7 | +1056/−35 | mHC seam 融合与辅助流重叠、W8A8 `q_norm + dynamic quant` 融合及 indexer 量化复用 | 启用 |
-| `0101-kvpool-mrv2-resume.patch` | 1 | +9/−0 | `pool_scheduler.py`。MRV2 抢占恢复时清理 `_preempted_req_ids` | v1/v2 启用；v0.34 由上游内置 |
+| `0015-fusion-upper-bound.patch` | 7 | +1048/−34 | mHC seam 融合与辅助流重叠、W8A8 `q_norm + dynamic quant` 融合及 indexer 量化复用 | 启用 |
 | `vllm.patch` | 1 | +64/−3 | `tokenizers/deepseek_v41_encoding.py`：控制 token 注入（防伪造轮次边界）、空 developer 消息 | 启用 |
 
-> **`0003` 不能因为「V2 默认走 `dsa_v41`」就删掉。** `dsa_v1.py` 在 V2 下确实会被
-> import（`worker/v2/attn_utils.py:64` 引用 `AscendDSAMetadataBuilder`）。它的改动由
-> `VLLM_ASCEND_V41_O_PROJ_2D` 门控、默认关闭，所以升级基线时可以**延后**处理。
+> v0.34 的 V2 路径仍调用 `dsa_v1.py`，由上游 `_wo_a_bmm` 自动选择单组小批量 2D MatMul。
 
 ### 2.3 `tests/`
 
@@ -213,7 +198,7 @@ git checkout -b replay ours && git rebase base32     # ← 冲突数才是真实
 
 ---
 
-## 4. 6 个 gate 与 V1 的差异
+## 4. v0320 的 6 个 gate 与 V1 的差异
 
 ```
 VLLM_ASCEND_V41_TRITON_SLOT_MAPPING     单 launch Triton 槽位映射
@@ -243,12 +228,9 @@ V1 的完整内容保存在 `v1` 分支（`3d429b6`），补丁为单文件 1788
 
 ### v0.34 当前默认 gate
 
-`start-server.sh` 默认注入：`TRITON_SLOT_MAPPING=1`、`ROPE_INDEX_SELECT=1`、
-`MOE_MASK_RANGE=1`、`ENGRAM_WKV_TP=1`、`ENGRAM_GATHER_MERGE=1`、`HC_PRE_FUSED=1`、
+`start-server.sh` 默认注入：`TRITON_SLOT_MAPPING=1`、`ENGRAM_WKV_TP=1`、`HC_PRE_FUSED=1`、
 `HC_SEAM_FUSED=1`、`HC_SEAM_OVERLAP=1`、`FUSED_NORM_QUANT=1`、
-`DSPARK_INPLACE_METADATA=1`、`QLI_NO_CANDIDATE=0` 和 `HCCL_OP_EXPANSION_MODE=AIV`。
-`REPLICATE_EMBEDDINGS`、`DSPARK_REPLICATE_MAIN_PROJ`、`ASYNC_METADATA`、
-`CPU_BINDING_NUMA_LOCAL` 默认均为 `0`。
+和 `HCCL_OP_EXPANSION_MODE=AIV`。
 
 默认 `--additional-config` 与 host-mode 验收一致：`enable_shared_expert_dp=false`、
 `multistream_overlap_shared_expert=true`、`enable_npugraph_ex=true`、
@@ -370,7 +352,7 @@ V1 的完整内容保存在 `v1` 分支（`3d429b6`），补丁为单文件 1788
 
 | 分支 | 基座 | 内容 |
 |---|---|---|
-| `main` / `v0340` | **`v0.34.0rc1` (f76408ca5)** | ★ **当前主线**。CANN 9.3.0 / python 3.12.13 / triton 3.6.0.post2 / memcache 1.3.1。树目录 `tree-v0340/`（`BASE_TREE_DIR`），PGO 用 `rc2/pgo/optim/pgo/`（3.12.13）。13 补丁 + `vllm.patch`，MRV1 移除；长上下文融合默认开启并完成 32K/64K/128K 验收 |
+| `main` / `v0340` | **`v0.34.0rc1` (f76408ca5)** | ★ **当前主线**。CANN 9.3.0 / python 3.12.13 / triton 3.6.0.post2 / memcache 1.3.1。树目录 `tree-v0340/`（`BASE_TREE_DIR`），PGO 用 `rc2/pgo/optim/pgo/`（3.12.13）。6 补丁 + `vllm.patch`，MRV1 移除；长上下文融合默认开启 |
 | `v0320` | `v0.32.0rc1` (24487f4f4) | 历史基座归档。CANN 9.2.1 / python 3.12.16 / triton 3.6.0.post2。树目录 `tree-v0320/`，PGO 用 `rc2/pgo/optim/pgo-3.12.16/`。5 补丁 + `vllm.patch` |
 | `v0300` | `v0.30.0` (c09d3e20b) | 历史基座归档。树目录 `tree-v0300/`，PGO 同上。5 补丁 + `vllm.patch` |
 | `v2` | `v0.30.0rc2` (8fde6d4e3) | 原 `v0.30.0rc2` 基线归档（6 补丁含 `0101`，`tree/`） |

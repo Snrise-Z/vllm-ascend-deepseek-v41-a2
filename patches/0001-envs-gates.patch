@@ -1,5 +1,5 @@
 diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
-index 7924158..e56700f 100644
+index a81b8b75a..055094276 100644
 --- a/vllm_ascend/envs.py
 +++ b/vllm_ascend/envs.py
 @@ -48,6 +48,18 @@ def _bool_env(name: str, default: bool) -> bool:
@@ -21,14 +21,10 @@ index 7924158..e56700f 100644
  env_variables: dict[str, Callable[[], Any]] = {
      # max compile thread number for package building. Usually, it is set to
      # the number of CPU cores. If not set, the default value is None, which
-@@ -90,6 +102,41 @@ env_variables: dict[str, Callable[[], Any]] = {
+@@ -90,6 +102,21 @@ env_variables: dict[str, Callable[[], Any]] = {
      # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
      # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
      "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
-+    # Experimental DSA RoPE cached lookup: index_select into resident buffers.
-+    # Default: 0 (disabled); valid values: 0 or 1. Not sensitive.
-+    # Requires review and NPU graph/accuracy/performance validation before use.
-+    "VLLM_ASCEND_ROPE_INDEX_SELECT": lambda: _v41_binary_env("VLLM_ASCEND_ROPE_INDEX_SELECT"),
 +    # Build the V4.1 packed-cache slot mapping with the single-launch Triton
 +    # kernel instead of the eager ~100-op chain. The kernel already exists
 +    # upstream but is selected only for the A5 packed-cache backend; on A3 the
@@ -39,22 +35,6 @@ index 7924158..e56700f 100644
 +    "VLLM_ASCEND_V41_TRITON_SLOT_MAPPING": lambda: _v41_binary_env(
 +        "VLLM_ASCEND_V41_TRITON_SLOT_MAPPING"
 +    ),
-+    # ---- Ported from deepseek-v4.1-flash-ascend910B -----------------------
-+    # Every one of these is opt-in and default 0, so an unset switch keeps the
-+    # upstream code path. Each is read once at import time by its module, which
-+    # also means flipping it needs a restart -- and those code paths sit inside
-+    # captured graphs, so a per-call flag could not take effect anyway.
-+    #
-+    # Replace `expert_map[topk_ids] != -1` with a contiguous-range compare when
-+    # the expert map is a standard linear EP placement; the compare uses int32
-+    # 0-dim tensors so aclnn does not cast topk_ids to int64 first. Not
-+    # sensitive.
-+    "VLLM_ASCEND_V41_MOE_MASK_RANGE": lambda: _v41_binary_env("VLLM_ASCEND_V41_MOE_MASK_RANGE"),
-+    # Run the unfiltered position TopK (mode 3) on every indexer layer instead of
-+    # the two-level candidate mechanism. The reference repo verified an
-+    # identical TopK on `npu_quant_lightning_indexer_v2`; this tree calls v3, so
-+    # that equivalence must be re-verified before enabling. Not sensitive.
-+    "VLLM_ASCEND_V41_QLI_NO_CANDIDATE": lambda: _v41_binary_env("VLLM_ASCEND_V41_QLI_NO_CANDIDATE"),
 +    # Shard the Engram gate `wkv` projection across TP ranks along the output
 +    # dimension and all-gather the result, instead of replicating the 314.6 MB
 +    # weight on every rank. Same per-element arithmetic, lower HBM footprint.

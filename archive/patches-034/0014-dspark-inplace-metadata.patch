@@ -1,0 +1,976 @@
+--- a/vllm_ascend/attention/dsa_v1.py
++++ b/vllm_ascend/attention/dsa_v1.py
+@@ -595,6 +595,7 @@
+     *,
+     use_logical_indices: bool = False,
+     num_query_per_req: int | None = None,
++    lengths_output: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Build DSpark non-causal visible slot ids for a paged SWA cache.
+ 
+@@ -626,7 +627,6 @@
+         and build_dspark_swa_indices_triton is not None
+         and query_start_loc.device.type == "npu"
+         and num_decode_tokens is not None
+-        and indices_output is None
+         and buffer is None
+     ):
+         return build_dspark_swa_indices_triton(
+@@ -635,6 +635,8 @@
+             num_decode_tokens,
+             index_width,
+             window_size,
++            indices_output=indices_output,
++            lengths_output=lengths_output,
+         )
+ 
+     query_lens = query_start_loc[1:] - query_start_loc[:-1]
+@@ -675,6 +677,19 @@
+         per_token_slots = per_token_slots.masked_fill(~valid_rows[:, None, None], -1)
+         per_token_lens = per_token_lens.masked_fill(~valid_rows, 0)
+ 
++    if lengths_output is not None:
++        if lengths_output.dtype != torch.int32 or tuple(lengths_output.shape) not in (
++            (num_decode_tokens,),
++            (num_decode_tokens, 1),
++        ):
++            raise ValueError(
++                "DSpark SWA lengths output must be int32 with shape "
++                f"({num_decode_tokens},) or ({num_decode_tokens}, 1), got "
++                f"{lengths_output.dtype}{tuple(lengths_output.shape)}"
++            )
++        lengths_output.view(-1).copy_(per_token_lens)
++        per_token_lens = lengths_output
++
+     if indices_output is not None:
+         if indices_output.shape != per_token_slots.shape:
+             raise ValueError(
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -9,7 +9,7 @@
+ """
+ 
+ from contextlib import contextmanager
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from typing import Any
+ 
+ import torch
+@@ -34,6 +34,7 @@
+ from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.attention.dsa_v1 import (
+     AscendDSABackend,
++    _aligned_dspark_index_width,
+     build_dspark_swa_indices,
+     dsv4_dsa_overlap_stream,
+     get_dspark_num_query_per_req,
+@@ -991,6 +992,14 @@
+         self._max_tokens = max_tokens
+         self._dspark_swa_indices = None
+         self._dspark_swa_lengths = None
++        # Populated only for the DSpark draft builder when graph-side metadata
++        # updates are enabled.  The source tensors are persistent slices of
++        # the runner's input buffers, so the captured update kernel reads live
++        # values at replay without rebuilding metadata from Python.
++        self._draft_live_positions: torch.Tensor | None = None
++        self._draft_decode_seq_lens: torch.Tensor | None = None
++        self._draft_decode_raw_slots: torch.Tensor | None = None
++        self._draft_decode_query_start_loc: torch.Tensor | None = None
+         self._cache_seq_lens = torch.zeros(max_reqs, dtype=torch.int32, device=device)
+         self._cmp_residual = torch.zeros(max_reqs, dtype=torch.int32, device=device)
+         self._smla_metadata = torch.zeros(query_metadata_size, dtype=torch.int32, device=device)
+@@ -1092,11 +1101,175 @@
+         common_attn_metadata,
+         **kwargs,
+     ) -> AscendDSAV41Metadata:
+-        return self.build(
++        common = common_attn_metadata
++        # DSpark's capture path historically omitted positions from
++        # CommonAttentionMetadata.  The draft query needs the live persistent
++        # position buffer so graph replay can refresh RoPE-derived metadata in
++        # place.
++        if self._draft_live_positions is not None and getattr(common, "positions", None) is None:
++            num_tokens = int(
++                getattr(
++                    common,
++                    "num_input_tokens",
++                    getattr(common, "num_actual_tokens", common.slot_mapping.shape[0]),
++                )
++            )
++            positions = self._draft_live_positions[:num_tokens]
++            common = (
++                common.replace(positions=positions)
++                if hasattr(common, "replace")
++                else replace(common, positions=positions)
++            )
++        metadata = self.build(
+             common_prefix_len=0,
+-            common_attn_metadata=common_attn_metadata,
++            common_attn_metadata=common,
+             **kwargs,
+         )
++        if self.supports_draft_decode_metadata_update:
++            if (
++                self._draft_decode_seq_lens is None
++                or self._draft_decode_raw_slots is None
++                or self._draft_decode_query_start_loc is None
++            ):
++                raise RuntimeError(
++                    "DSpark draft metadata update buffers must be configured before graph capture"
++                )
++            # Bind every address consumed by the captured update to the runner's
++            # persistent buffers.  Capture-time CommonAttentionMetadata tensors
++            # are not guaranteed to keep these exact addresses, so copying at
++            # replay from capture state would silently alias stale metadata.
++            num_reqs = metadata.num_reqs
++            num_tokens = metadata.num_actual_tokens
++            metadata.query_start_loc = self._draft_decode_query_start_loc[: num_reqs + 1]
++            metadata.seq_lens = self._draft_decode_seq_lens[:num_reqs]
++            metadata.cache_seq_lens = metadata.seq_lens
++            metadata.positions = self._draft_live_positions[:num_tokens]
++            metadata.slot_mapping = self._draft_decode_raw_slots[:num_tokens]
++            # SMLA metadata planning must be captured with a fixed upper bound;
++            # the live seq_lens supplied at replay then determines the actual work.
++            metadata.max_seq_len = int(self.vllm_config.model_config.max_model_len)
++            metadata.max_cache_seq_len = metadata.max_seq_len
++        return metadata
++
++    def configure_draft_decode_update(
++        self,
++        positions: torch.Tensor,
++        seq_lens: torch.Tensor,
++        slot_mapping: torch.Tensor,
++        query_start_loc: torch.Tensor,
++    ) -> None:
++        """Bind the draft builder to the live persistent runner buffers."""
++        if self._cache_kind != "swa" or self._uses_a5_packed_cache:
++            raise ValueError(
++                "DSpark in-graph metadata update requires the uncompressed A2/A3 "
++                f"sliding-window cache path, got kind={self._cache_kind!r} "
++                f"packed={self._uses_a5_packed_cache}"
++            )
++        self._draft_live_positions = positions
++        self._draft_decode_seq_lens = seq_lens
++        self._draft_decode_raw_slots = slot_mapping
++        self._draft_decode_query_start_loc = query_start_loc
++        self.supports_draft_decode_metadata_update = True
++
++    def update_draft_decode_metadata(self, metadata: AscendDSAV41Metadata) -> None:
++        """Refresh all DSpark-SWA decode metadata in persistent buffers.
++
++        This method is recorded inside the FULL draft graph.  Every operation
++        therefore reads the runner's persistent input buffers and writes the
++        already-captured metadata buffers in place.
++        """
++        if (
++            self._draft_decode_seq_lens is None
++            or self._draft_decode_raw_slots is None
++            or self._draft_decode_query_start_loc is None
++            or self._draft_live_positions is None
++        ):
++            raise RuntimeError("DSpark draft metadata update was not initialized for graph capture")
++
++        num_reqs = metadata.num_reqs
++        num_tokens = metadata.num_actual_tokens
++        positions = self._draft_live_positions[:num_tokens]
++        query_start_loc = self._draft_decode_query_start_loc[: num_reqs + 1]
++        metadata.query_start_loc = query_start_loc
++        metadata.positions = positions
++        metadata.seq_lens.copy_(self._draft_decode_seq_lens[:num_reqs])
++        if metadata.cache_seq_lens is None or metadata.cache_seq_lens is not metadata.seq_lens:
++            metadata.cache_seq_lens = metadata.seq_lens
++
++        # Refresh the resident RoPE buffers.  get_cos_and_sin_dsa(use_cache=True)
++        # writes into the process-global graph-stable runtime buffers whose
++        # addresses the draft graph captured.
++        cos, sin = get_cos_and_sin_dsa(positions, use_cache=True)
++        metadata.cos, metadata.sin = cos, sin
++
++        raw_slots = self._draft_decode_raw_slots[:num_tokens]
++        if self._triton_slot_mapping and raw_slots.device.type == "npu":
++            from vllm_ascend.ops.triton.packed_cache_slot_mapping import (
++                build_packed_cache_slot_mapping,
++            )
++
++            prepared_slots, prepared_flat_slots = build_packed_cache_slot_mapping(
++                raw_slots,
++                positions,
++                query_start_loc,
++                num_tokens,
++                metadata.num_actual_reqs,
++                num_tokens,
++                metadata.storage_block_size,
++                1,
++                coordinates_output=self._slot_mapping_2d[:num_tokens],
++                flat_output=self._flat_slot_mapping[:num_tokens],
++            )
++        else:
++            valid = raw_slots >= 0
++            physical = raw_slots.clamp_min(0).to(self._slot_mapping_2d.dtype)
++            neg = self._sentinel(-1, self._slot_mapping_2d.dtype)
++            torch.where(
++                valid,
++                torch.div(physical, metadata.storage_block_size, rounding_mode="floor"),
++                neg,
++                out=self._slot_mapping_2d[:num_tokens, 0],
++            )
++            torch.where(
++                valid,
++                physical.remainder(metadata.storage_block_size),
++                neg,
++                out=self._slot_mapping_2d[:num_tokens, 1],
++            )
++            flat_neg = self._sentinel(-1, self._flat_slot_mapping.dtype)
++            torch.where(
++                valid,
++                raw_slots,
++                flat_neg,
++                out=self._flat_slot_mapping[:num_tokens],
++            )
++            prepared_slots = self._slot_mapping_2d[:num_tokens]
++            prepared_flat_slots = self._flat_slot_mapping[:num_tokens]
++        metadata.slot_mapping = prepared_slots
++        metadata.flat_slot_mapping = prepared_flat_slots
++
++        if metadata.ori_sparse_indices is not None:
++            build_dspark_swa_indices(
++                metadata.block_table[:num_reqs],
++                self.vllm_config.speculative_config.num_speculative_tokens,
++                self._window_size,
++                metadata.storage_block_size,
++                query_start_loc,
++                metadata.seq_lens,
++                num_tokens,
++                use_logical_indices=True,
++                num_query_per_req=self._dspark_num_query_per_req,
++                indices_output=metadata.ori_sparse_indices,
++                lengths_output=metadata.ori_topk_length,
++            )
++
++        # For non-causal DSpark SWA the explicit-index SMLA plan depends only
++        # on the static graph shape (query width, ori_topk, mask mode), not on
++        # live seq_lens/topk lengths.  The 1024-entry AICPU metadata op is
++        # consequently invariant across decode steps and does not need to run
++        # inside the captured graph (where it also adds an AICPU launch).
++        if metadata.smla_metadata is None:
++            raise RuntimeError("DSpark draft SMLA metadata was not captured")
+ 
+     def build_for_drafting(self, common_attn_metadata, draft_index, **kwargs):
+         # DSpark issues one eager block per step. Group-local tables and slots
+@@ -1488,6 +1661,24 @@
+                 ).view(req.num_reqs, blocks_per_req)
+         noncausal = not bool(getattr(common, "causal", True))
+         if noncausal and req.ori_sparse_indices is None:
++            if self._dspark_swa_indices is None:
++                query_width = self._dspark_num_query_per_req
++                if query_width is None:
++                    query_width = self.vllm_config.speculative_config.num_speculative_tokens + 1
++                index_width = _aligned_dspark_index_width(window_size, query_width)
++                self._dspark_swa_indices = torch.empty(
++                    (self._max_tokens, 1, index_width),
++                    dtype=torch.int32,
++                    device=req.seq_lens.device,
++                )
++                self._dspark_swa_lengths = torch.empty(
++                    (self._max_tokens, 1),
++                    dtype=torch.int32,
++                    device=req.seq_lens.device,
++                )
++            assert self._dspark_swa_lengths is not None
++            indices_view = self._dspark_swa_indices[: req.num_actual_tokens]
++            lengths_view = self._dspark_swa_lengths[: req.num_actual_tokens]
+             req.ori_sparse_indices, req.ori_topk_length = build_dspark_swa_indices(
+                 common.block_table_tensor[: req.num_reqs],
+                 self.vllm_config.speculative_config.num_speculative_tokens,
+@@ -1496,25 +1687,11 @@
+                 common.query_start_loc[: req.num_reqs + 1],
+                 req.seq_lens,
+                 req.num_actual_tokens,
++                indices_output=indices_view,
++                lengths_output=lengths_view,
+                 use_logical_indices=True,
+                 num_query_per_req=self._dspark_num_query_per_req,
+             )
+-            # Full draft graphs retain these addresses from capture. Rebuild
+-            # the values in persistent buffers rather than returning temporary
+-            # tensors whose capture-time contents never advance with decoding.
+-            if self._dspark_swa_indices is None:
+-                self._dspark_swa_indices = req.ori_sparse_indices.new_empty(
+-                    (self._max_tokens, *req.ori_sparse_indices.shape[1:])
+-                )
+-                self._dspark_swa_lengths = req.ori_topk_length.new_empty(
+-                    (self._max_tokens, *req.ori_topk_length.shape[1:])
+-                )
+-            indices_view = self._dspark_swa_indices[: req.num_actual_tokens]
+-            assert self._dspark_swa_lengths is not None
+-            lengths_view = self._dspark_swa_lengths[: req.num_actual_tokens]
+-            indices_view.copy_(req.ori_sparse_indices)
+-            lengths_view.copy_(req.ori_topk_length)
+-            req.ori_sparse_indices, req.ori_topk_length = indices_view, lengths_view
+         replay_start = getattr(common, "replay_start", None)
+         replay_visible_lens = None
+         if replay_start is not None and req.cache_kind == "swa":
+--- a/vllm_ascend/cpu_binding.py
++++ b/vllm_ascend/cpu_binding.py
+@@ -10,6 +10,7 @@
+ import regex as re
+ from vllm.logger import logger
+ 
++from vllm_ascend import envs
+ from vllm_ascend.device.hardware_profile import (
+     CPUBindingMode,
+     DeviceAddressingMode,
+@@ -557,6 +558,8 @@
+             self.build_global_slice_cpu_pool()
+             return
+ 
++        numa_local = bool(envs.VLLM_ASCEND_CPU_BINDING_NUMA_LOCAL)
++        min_cpus_per_npu = self._min_cpus_per_npu()
+         allowed_cpu_set = set(self.device_info.allowed_cpus)
+         # Consider all logical NPUs to avoid CPU distribution overlap across worker processes.
+         candidate_npus = [
+@@ -567,14 +570,30 @@
+             if npu in self.device_info.running_npu_list
+             or any(cpu in allowed_cpu_set for cpu in self.device_info.npu_affinity.get(npu, []))
+         ]
++        base_lists: dict[int, list[int]] = {}
++        base_groups: dict[tuple[int, ...], list[int]] = defaultdict(list)
+         for npu in candidate_npus:
+             base_cpu_list = [
+                 cpu for cpu in self.device_info.npu_affinity.get(npu, []) if cpu in self.device_info.allowed_cpus
+             ]
+             if not base_cpu_list:
+                 raise RuntimeError("CPUs available in 'Cpus_allowed_list' conflict with NUMA affinity.")
+-            extra_cpu_list = self.extend_numa(base_cpu_list)
+-            self.npu_cpu_pool[npu] = extra_cpu_list
++            base_lists[npu] = base_cpu_list
++            base_groups[tuple(base_cpu_list)].append(npu)
++
++        # On 910B3/A2 two NPUs commonly share one NUMA node.  Extending that
++        # shared list into the next NUMA before splitting gives the second NPU
++        # CPUs on the wrong node.  Split the local node first when it has
++        # enough CPUs for every NPU sharing it; only spill over when it does
++        # not.
++        for base_cpus, npus in base_groups.items():
++            local_pool = list(base_cpus)
++            if numa_local and len(local_pool) >= min_cpus_per_npu * len(npus):
++                pool = local_pool
++            else:
++                pool = self.extend_numa(local_pool)
++            for npu in npus:
++                self.npu_cpu_pool[npu] = pool
+ 
+         groups = defaultdict(list)
+         for npu, cpus in self.npu_cpu_pool.items():
+--- a/vllm_ascend/envs.py
++++ b/vllm_ascend/envs.py
+@@ -122,6 +122,38 @@
+     # (aic_scalar_ratio 0.57, mac 0.085) and its tiling leaves the vector stage
+     # on 6 of 40 cores when bs <= 32.
+     "VLLM_ASCEND_V41_HC_PRE_FUSED": lambda: _strict_binary_env("VLLM_ASCEND_V41_HC_PRE_FUSED"),
++    # Replicate the target and draft input embedding tables on every TP rank.
++    # Embedding lookups then need no per-step TP all-reduce.
++    "VLLM_ASCEND_V41_REPLICATE_EMBEDDINGS": lambda: _strict_binary_env(
++        "VLLM_ASCEND_V41_REPLICATE_EMBEDDINGS"
++    ),
++    # Batch the per-slot Engram TP head all-gather into one collective.
++    "VLLM_ASCEND_V41_ENGRAM_GATHER_MERGE": lambda: _strict_binary_env(
++        "VLLM_ASCEND_V41_ENGRAM_GATHER_MERGE"
++    ),
++    # Run V4.1 target metadata producers on an external worker stream on A2/A3
++    # so QLI/SMLA/compressor metadata overlaps graph-entry work.
++    "VLLM_ASCEND_V41_ASYNC_METADATA": lambda: _strict_binary_env(
++        "VLLM_ASCEND_V41_ASYNC_METADATA"
++    ),
++    # Replicate the small DSpark main_proj on every TP rank to remove one
++    # per-step all-gather on A2 (where main_proj is BF16).
++    "VLLM_ASCEND_V41_DSPARK_REPLICATE_MAIN_PROJ": lambda: _strict_binary_env(
++        "VLLM_ASCEND_V41_DSPARK_REPLICATE_MAIN_PROJ"
++    ),
++    # Update DSpark draft SWA metadata (slot mapping, RoPE, DSpark visible
++    # indices and SMLA plan) inside the captured FULL graph instead of
++    # rebuilding attention metadata eagerly before every replay.
++    "VLLM_ASCEND_V41_DSPARK_INPLACE_METADATA": lambda: _strict_binary_env(
++        "VLLM_ASCEND_V41_DSPARK_INPLACE_METADATA"
++    ),
++    # Respect the real per-NPU NUMA affinity reported by npu-smi.  On A2
++    # systems where two NPUs share one NUMA node, split that node's CPUs
++    # between the two NPUs instead of spilling the second NPU onto the next
++    # NUMA node.
++    "VLLM_ASCEND_CPU_BINDING_NUMA_LOCAL": lambda: _strict_binary_env(
++        "VLLM_ASCEND_CPU_BINDING_NUMA_LOCAL"
++    ),
+ }
+ 
+ # end-env-vars-definition
+--- a/vllm_ascend/models/deepseek_v41/dspark.py
++++ b/vllm_ascend/models/deepseek_v41/dspark.py
+@@ -34,6 +34,7 @@
+ from vllm.model_executor.models.utils import PPMissingLayer, maybe_prefix, process_eagle_weight
+ from vllm.platforms import current_platform
+ 
++from vllm_ascend import envs as ascend_envs
+ from vllm_ascend.attention.context_parallel.dsa_v41_cp import get_v41_cp_classes
+ from vllm_ascend.attention.dsa_v1 import AscendDSAImpl, OProjBufferPool
+ from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend, DeepseekV41CacheLayer, scatter_cache_sk
+@@ -169,11 +170,13 @@
+         self.num_dspark_layers = _get_dspark_num_mtp_layers(config)
+         self.mtp_start_layer_idx = config.num_hidden_layers
+ 
++        replicate_embed = ascend_envs.VLLM_ASCEND_V41_REPLICATE_EMBEDDINGS
+         self.embed_tokens = VocabParallelEmbedding(
+             config.vocab_size,
+             config.hidden_size,
+             quant_config=vllm_config.quant_config,
+             prefix=maybe_prefix(prefix, "embed_tokens"),
++            disable_tp=replicate_embed,
+         )
+         self.layers = torch.nn.ModuleDict(
+             {
+@@ -226,6 +229,10 @@
+             if DeviceOperator.get_dsv41_packed_cache_ops() is not None and quant_method in ("fp8", "ascend")
+             else None
+         )
++        replicate_main_proj = (
++            ascend_envs.VLLM_ASCEND_V41_DSPARK_REPLICATE_MAIN_PROJ
++            and DeviceOperator.get_dsv41_packed_cache_ops() is None
++        )
+         self.main_proj = ColumnParallelLinear(
+             config.hidden_size * len(self.target_layer_ids),
+             config.hidden_size,
+@@ -234,7 +241,8 @@
+             quant_config=main_proj_quant_config,
+             # Match the checkpoint name so per-layer quant descriptions resolve.
+             prefix="mtp.0.main_proj",
+-            gather_output=True,
++            gather_output=not replicate_main_proj,
++            disable_tp=replicate_main_proj,
+         )
+         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+         first_layer.main_proj = self.main_proj
+--- a/vllm_ascend/models/deepseek_v41/engram/embedding.py
++++ b/vllm_ascend/models/deepseek_v41/engram/embedding.py
+@@ -545,15 +545,10 @@
+                     self._store_rows(self.weight_scale_inv, getattr(self, "_scales_uva", None), offset, scales)
+         logger.info("Engram rows [%d, %d) loaded from %s", start, end, index[key])
+ 
+-    def embed_gathered(
++    def _embed_gathered_local(
+         self, gathered: torch.Tensor, num_tokens: int, *, cpu_ids=None, local_values=None
+     ) -> torch.Tensor:
+-        """Embed ids already gathered across the EDP group.
+-
+-        ``gathered`` is ``[slot * EDP, n_hash_cols]`` rank-major; each replica
+-        keeps its own ``num_tokens`` window. Returns ``[num_tokens, n_hash_cols,
+-        dim]`` bf16 with the heads back in checkpoint order.
+-        """
++        """Embed ids on this rank's TP head shard, before the TP gather."""
+         # The kernel supports the per-layer slice without a contiguous copy.
+         if local_values is not None:
+             out = local_values
+@@ -571,10 +566,27 @@
+             out = exchange_engram_rows(out, num_tokens)
+         else:
+             out = out[:num_tokens]
++        return out
++
++    def _gather_tp_heads(self, out: torch.Tensor) -> torch.Tensor:
+         if self.tp_size > 1:
+             out = tensor_model_parallel_all_gather(out, dim=1)
+         return out[:, : self.n_hash_cols]
+ 
++    def embed_gathered(
++        self, gathered: torch.Tensor, num_tokens: int, *, cpu_ids=None, local_values=None
++    ) -> torch.Tensor:
++        """Embed ids already gathered across the EDP group.
++
++        ``gathered`` is ``[slot * EDP, n_hash_cols]`` rank-major; each replica
++        keeps its own ``num_tokens`` window. Returns ``[num_tokens, n_hash_cols,
++        dim]`` bf16 with the heads back in checkpoint order.
++        """
++        out = self._embed_gathered_local(
++            gathered, num_tokens, cpu_ids=cpu_ids, local_values=local_values
++        )
++        return self._gather_tp_heads(out)
++
+     @staticmethod
+     def wait_lookup(done, external: bool = False) -> None:
+         """Make the current stream wait for an asynchronous table lookup."""
+@@ -626,6 +638,60 @@
+             _torch_lookup(self, indices, out)
+ 
+ 
++def can_batch_embed_gathered(tables: list[AscendParallelEngramEmbedding]) -> bool:
++    """Return whether multiple Engram tables can share one TP head all-gather.
++
++    The fast path requires replicated token windows (``dp_size == 1``) and
++    identical local head layouts, which is the production TP8 layout for the
++    two Engram slots.  A shared host table uses ``dp_size == 1`` as well: every
++    local TP shard still owns distinct heads, so batching the TP gathers is
++    safe while DP exchange remains a per-table operation inside lookup.
++    """
++    if len(tables) < 2:
++        return False
++    first = tables[0]
++    if first.dp_size != 1 or first.tp_size <= 1:
++        return False
++    layout = (first.tp_size, first.part_n_hash_cols, first.n_hash_cols, first.dim)
++    return all(
++        (table.tp_size, table.part_n_hash_cols, table.n_hash_cols, table.dim) == layout
++        for table in tables[1:]
++    )
++
++
++def embed_gathered_batch(
++    tables: list[AscendParallelEngramEmbedding],
++    gathered: torch.Tensor,
++    num_tokens: int,
++    *,
++    cpu_ids: torch.Tensor | None = None,
++    batch_values=None,
++) -> list[torch.Tensor]:
++    """Run each table's local lookup, then one TP all-gather for all slots."""
++    local_outputs = []
++    for slot, table in enumerate(tables):
++        options = {}
++        if cpu_ids is not None:
++            options["cpu_ids"] = cpu_ids[:, slot]
++        if batch_values is not None:
++            options["local_values"] = batch_values[slot]
++        local_outputs.append(
++            table._embed_gathered_local(gathered[:, slot], num_tokens, **options)
++        )
++
++    # Flatten slots into the token dimension so HCCL gathers one contiguous
++    # [slots * tokens, local_heads, dim] tensor for every Engram slot at once.
++    local = torch.cat(local_outputs, dim=0).contiguous()
++    gathered_local = tensor_model_parallel_all_gather(local, dim=1)
++    gathered_local = gathered_local.reshape(
++        len(tables), num_tokens, tables[0].tp_size * tables[0].part_n_hash_cols, tables[0].dim
++    )
++    return [
++        gathered_local[slot, :, : table.n_hash_cols]
++        for slot, table in enumerate(tables)
++    ]
++
++
+ def _torch_lookup(embed: AscendParallelEngramEmbedding, indices, out) -> None:
+     """CPU reference used by tests and bring-up without a device table."""
+     heads = embed.part_n_hash_cols
+--- a/vllm_ascend/models/deepseek_v41/model.py
++++ b/vllm_ascend/models/deepseek_v41/model.py
+@@ -31,6 +31,7 @@
+ )
+ from vllm.distributed.utils import get_pp_indices
+ from vllm.forward_context import get_forward_context, is_forward_context_available
++from vllm.logger import init_logger
+ from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
+ from vllm.model_executor.layers.fused_moe import (
+     FusedMoEFactory,
+@@ -120,6 +121,8 @@
+ from .engram.embedding import (
+     AscendParallelEngramEmbedding,
+     EngramSharedLoadError,
++    can_batch_embed_gathered,
++    embed_gathered_batch,
+     engram_storage_dtype,
+     preflight_engram_checkpoint,
+ )
+@@ -135,6 +138,8 @@
+ from .engram_lifecycle import close_engram_on_init_failure
+ from .indexer import DeepseekV41Indexer
+ 
++logger = init_logger(__name__)
++
+ 
+ def _retain_local_engram_tables(model):
+     """Keep earlier buffers reachable without starting a collective."""
+@@ -1204,11 +1209,13 @@
+         self.topk_indices_buffer = topk_indices_buffer
+ 
+         if get_pp_group().is_first_rank:
++            replicate_embed = ascend_envs.VLLM_ASCEND_V41_REPLICATE_EMBEDDINGS
+             self.embed_tokens = VocabParallelEmbedding(
+                 config.vocab_size,
+                 config.hidden_size,
+                 quant_config=quant_config,
+                 prefix=f"{prefix}.embed_tokens",
++                disable_tp=replicate_embed,
+             )
+         else:
+             self.embed_tokens = PPMissingLayer()
+@@ -1628,6 +1635,23 @@
+                 direct = output_buffers is not None and tables[0].dp_size == 1 and tables[0].tp_size == 1
+                 if not direct:
+                     batch_values = reader.lookup_layers(tables, gathered, cpu_hashes)
++            batched_values = None
++            if (
++                ascend_envs.VLLM_ASCEND_V41_ENGRAM_GATHER_MERGE
++                and not self._engram_overlap_enabled
++                and can_batch_embed_gathered(tables)
++            ):
++                batched_values = embed_gathered_batch(
++                    tables,
++                    gathered,
++                    hashes.shape[0],
++                    cpu_ids=cpu_hashes,
++                    batch_values=batch_values,
++                )
++                logger.info_once(
++                    "Engram TP head gather batched across %d slots",
++                    len(tables),
++                )
+             for slot, (layer_id, table) in enumerate(zip(layer_ids, tables)):
+                 lookup_options = {} if cpu_hashes is None else {"cpu_ids": cpu_hashes[:, slot]}
+                 direct = output_buffers is not None and table.dp_size == 1 and table.tp_size == 1
+@@ -1642,9 +1666,14 @@
+                     target[count:output_tokens].zero_()
+                     lookups[layer_id] = target
+                 else:
+-                    if batch_values is not None:
+-                        lookup_options["local_values"] = batch_values[slot]
+-                    values = table.embed_gathered(gathered[:, slot], hashes.shape[0], **lookup_options).flatten(1)
++                    if batched_values is not None:
++                        values = batched_values[slot].flatten(1)
++                    else:
++                        if batch_values is not None:
++                            lookup_options["local_values"] = batch_values[slot]
++                        values = table.embed_gathered(
++                            gathered[:, slot], hashes.shape[0], **lookup_options
++                        ).flatten(1)
+                     if output_buffers is None:
+                         lookups[layer_id] = values
+                     else:
+--- a/vllm_ascend/ops/triton/spec_decode/dspark_swa_indices.py
++++ b/vllm_ascend/ops/triton/spec_decode/dspark_swa_indices.py
+@@ -50,18 +50,46 @@
+     num_tokens: int,
+     index_width: int,
+     window_size: int,
++    indices_output: torch.Tensor | None = None,
++    lengths_output: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Build request-local DSpark SWA indices with one kernel launch."""
+-    indices = torch.empty(
+-        (num_tokens, 1, index_width),
+-        dtype=torch.int32,
+-        device=query_start_loc.device,
+-    )
+-    lengths = torch.empty(
+-        (num_tokens, 1),
+-        dtype=torch.int32,
+-        device=query_start_loc.device,
+-    )
++    index_shape = (num_tokens, 1, index_width)
++    if indices_output is None:
++        indices = torch.empty(
++            index_shape,
++            dtype=torch.int32,
++            device=query_start_loc.device,
++        )
++    else:
++        if tuple(indices_output.shape) != index_shape or indices_output.dtype != torch.int32:
++            raise ValueError(
++                f"DSpark SWA indices output must be int32{index_shape}, got "
++                f"{indices_output.dtype}{tuple(indices_output.shape)}"
++            )
++        if not indices_output.is_contiguous():
++            raise ValueError("DSpark SWA indices output must be contiguous")
++        indices = indices_output
++
++    if lengths_output is None:
++        lengths = torch.empty(
++            (num_tokens, 1),
++            dtype=torch.int32,
++            device=query_start_loc.device,
++        )
++    else:
++        if lengths_output.dtype != torch.int32 or tuple(lengths_output.shape) not in (
++            (num_tokens,),
++            (num_tokens, 1),
++        ):
++            raise ValueError(
++                "DSpark SWA lengths output must be int32 with shape "
++                f"({num_tokens},) or ({num_tokens}, 1), got "
++                f"{lengths_output.dtype}{tuple(lengths_output.shape)}"
++            )
++        if not lengths_output.is_contiguous():
++            raise ValueError("DSpark SWA lengths output must be contiguous")
++        lengths = lengths_output.view(num_tokens, 1)
+     if num_tokens == 0:
+         return indices, lengths
+ 
+--- a/vllm_ascend/worker/device_metadata.py
++++ b/vllm_ascend/worker/device_metadata.py
+@@ -18,7 +18,7 @@
+ from contextvars import ContextVar
+ from dataclasses import dataclass
+ from enum import IntEnum
+-from typing import Protocol, runtime_checkable
++from typing import Any, Protocol, runtime_checkable
+ 
+ import torch
+ from vllm.forward_context import BatchDescriptor, get_forward_context, is_forward_context_available
+@@ -163,7 +163,7 @@
+     def release(self) -> None:
+         if not self._submission_in_flight:
+             raise RuntimeError("No device metadata submission is in flight")
+-        if not self.capture_producers:
++        if not self.capture_producers and not torch.npu.is_current_stream_capturing():
+             self._buffer_reusable.record(torch.npu.current_stream())
+             self._has_reuse_fence = True
+         # Captured producers are joined before release. The next input-ready
+@@ -171,6 +171,15 @@
+         self._submission_in_flight = False
+         self._batch_descriptor = None
+ 
++    def reset_external_events(self) -> None:
++        """Drain and reset graph-external events after target graph capture."""
++        if not self._external_stage_ready:
++            return
++        main = torch.npu.current_stream()
++        main.wait_stream(self.stream)
++        for event in self._external_stage_ready.values():
++            event.reset(main)
++
+ 
+ def wait_for_device_metadata(stage: DeviceMetadataStage, group_id: int) -> None:
+     if not is_forward_context_available():
+@@ -197,21 +206,38 @@
+     Every producer is joined before the next async step may reuse its inputs.
+     """
+ 
+-    def __init__(self):
+-        self.executor = DeviceMetadataExecutor(capture_producers=True)
++    def __init__(self, *, capture_producers: bool = True):
++        self.capture_producers = capture_producers
++        self.executor = DeviceMetadataExecutor(capture_producers=capture_producers)
+         self._tasks: tuple[DeviceMetadataTask, ...] = ()
+         self._failed = False
+ 
+     def run_build(self, build_fn, **kwargs):
+-        full_graph = kwargs.get("full_graph_mode", False) or kwargs.get("for_cudagraph_capture", False)
+-        with self.build(kwargs["attn_groups"], full_graph):
++        for_capture = bool(kwargs.get("for_cudagraph_capture", False))
++        full_graph = bool(kwargs.get("full_graph_mode", False) or for_capture)
++        batch_descriptor = (
++            kwargs.get("num_tokens") if (for_capture and not self.capture_producers) else None
++        )
++        with self.build(
++            kwargs["attn_groups"],
++            full_graph,
++            for_capture=for_capture,
++            batch_descriptor=batch_descriptor,
++        ):
+             metadata = build_fn(**kwargs)
+             for resource in metadata.values():
+                 resource.device_metadata_executor = self.executor
+             return metadata
+ 
+     @contextmanager
+-    def build(self, attn_groups, full_graph: bool):
++    def build(
++        self,
++        attn_groups,
++        full_graph: bool,
++        *,
++        for_capture: bool = False,
++        batch_descriptor: Any = None,
++    ):
+         if self._failed:
+             raise RuntimeError("Metadata producer failed; recreate the target model state before retrying")
+         if self.executor.submission_in_flight or self._tasks:
+@@ -225,7 +251,9 @@
+         }
+         with ExitStack() as stack:
+             for provider in providers.values():
+-                stack.enter_context(provider.defer_device_metadata(in_graph=full_graph))
++                stack.enter_context(
++                    provider.defer_device_metadata(in_graph=(full_graph and self.capture_producers))
++                )
+             try:
+                 yield
+             except BaseException:
+@@ -235,15 +263,34 @@
+             self._tasks = tuple(
+                 task for provider in providers.values() for task in provider.take_device_metadata_tasks()
+             )
+-        if not full_graph:
++        if not self.capture_producers:
++            # Graph-external producer stream (A2/A3): submit outside capture
++            # with external events, or immediately for eager execution.
++            if for_capture:
++                self.begin_forward(batch_descriptor=batch_descriptor)
++            elif not full_graph:
++                self.begin_forward(batch_descriptor=None)
++        elif not full_graph:
+             self.begin_forward()
+ 
+-    def begin_forward(self):
++    def submit_for_replay(self, batch_descriptor: Any) -> None:
++        if (
++            not self.capture_producers
++            and self._tasks
++            and not self.executor.submission_in_flight
++        ):
++            self.begin_forward(batch_descriptor=batch_descriptor)
++
++    def reset_after_capture(self) -> None:
++        if not self.capture_producers:
++            self.executor.reset_external_events()
++
++    def begin_forward(self, batch_descriptor: Any = None):
+         """Called inside target graph warmup/capture, or after eager prepare."""
+         if not self._tasks or self.executor.submission_in_flight:
+             return
+         try:
+-            self.executor.submit(self._tasks)
++            self.executor.submit(self._tasks, batch_descriptor=batch_descriptor)
+         except BaseException:
+             self._failed = True
+             if self.executor.submission_in_flight:
+@@ -262,8 +309,12 @@
+         self._tasks = ()
+ 
+     def finish_replay(self):
+-        # Producers, waits and joins are all graph nodes. Runtime preparation
+-        # only refreshed their persistent inputs; do not re-submit on the host.
+-        if self.executor.submission_in_flight:
+-            raise RuntimeError("Graph-side metadata was unexpectedly submitted outside capture")
++        # Captured producers: waits and joins are all graph nodes.  Graph-
++        # external producers: release the in-flight submission and record the
++        # reuse fence after the FULL graph replay has been enqueued.
++        if self.capture_producers:
++            if self.executor.submission_in_flight:
++                raise RuntimeError("Graph-side metadata was unexpectedly submitted outside capture")
++        elif self.executor.submission_in_flight:
++            self.executor.release()
+         self._tasks = ()
+--- a/vllm_ascend/worker/v2/aclgraph_utils.py
++++ b/vllm_ascend/worker/v2/aclgraph_utils.py
+@@ -133,6 +133,8 @@
+ 
+         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+         try:
++            if metadata is not None:
++                metadata.submit_for_replay(desc.num_tokens)
+             prepare_engram = getattr(self.model_runner.model_state, "prepare_engram", None)
+             if prepare_engram is not None:
+                 # Match FULL replay's DP padding before lookup consumes it.
+@@ -240,6 +242,7 @@
+             # Input preparation can fail before ModelWithContext.forward runs.
+             if metadata is not None:
+                 metadata.finish()
++                metadata.reset_after_capture()
+ 
+ 
+ class ModelWithContext(nn.Module):
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -60,6 +60,7 @@
+ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+ from vllm.v1.worker.utils import get_uniform_decode_token_count
+ 
++from vllm_ascend import envs
+ from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.ascend_forward_context import (
+     MoECommType,
+@@ -593,8 +594,9 @@
+         prepare_v41_source_rope(self)
+         # Recreate along with KV initialization: profiling capture owns a
+         # throwaway model state and must not leak event/buffer bindings.
++        a2_async_metadata = envs.VLLM_ASCEND_V41_ASYNC_METADATA
+         self.model_state.device_metadata = (
+-            TargetDeviceMetadata()
++            TargetDeviceMetadata(capture_producers=True)
+             if uses_a5_packed_cache()
+             and (
+                 self.model_config.architecture == "DeepseekV41ForCausalLM"
+@@ -604,7 +606,15 @@
+                     and self.vllm_config.attention_config.indexer_kv_dtype == "fp8"
+                 )
+             )
+-            else None
++            else (
++                TargetDeviceMetadata(capture_producers=False)
++                if (
++                    a2_async_metadata
++                    and not uses_a5_packed_cache()
++                    and self.model_config.architecture == "DeepseekV41ForCausalLM"
++                )
++                else None
++            )
+         )
+ 
+         # Register the exact bound state-copy layouts; kernel_warmup owns
+--- a/vllm_ascend/worker/v2/spec_decode/dflash/aclgraph.py
++++ b/vllm_ascend/worker/v2/spec_decode/dflash/aclgraph.py
+@@ -100,6 +100,8 @@
+     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+         """Override run_fullgraph to update full graph params in run_fullgraph."""
+         num_tokens = desc.num_tokens
++        if getattr(self.speculator, "supports_decode_metadata_update", False):
++            return super().run_fullgraph(desc)
+         attn_backend = list(self.speculator.attn_backends.values())[0]
+         if all(backend is AscendFlashAttentionBackend for backend in self.speculator.attn_backends.values()):
+             # Length preparation and FlashAttn tiling run inside the graph,
+--- a/vllm_ascend/worker/v2/spec_decode/dspark/speculator.py
++++ b/vllm_ascend/worker/v2/spec_decode/dspark/speculator.py
+@@ -23,6 +23,7 @@
+ from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vllm_config
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.distributed import get_dcp_group
++from vllm.logger import init_logger
+ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+ from vllm.v1.attention.backend import AttentionBackend
+ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+@@ -32,6 +33,7 @@
+ )
+ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_layers_from_config
+ 
++from vllm_ascend import envs as ascend_envs
+ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
+ from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
+@@ -57,6 +59,8 @@
+     prepare_replicated_draft_profile_inputs,
+ )
+ 
++logger = init_logger(__name__)
++
+ 
+ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
+     _speculator_name = "DSpark"
+@@ -263,6 +267,32 @@
+             self.attn_architecture, self.use_flashmla, self.use_a3_mla_sink = detect_draft_attn_architecture(
+                 self.attn_groups
+             )
++            if ascend_envs.VLLM_ASCEND_V41_DSPARK_INPLACE_METADATA:
++                configured = 0
++                for groups in self.attn_groups:
++                    for group in groups:
++                        configure = getattr(
++                            group.get_metadata_builder(0),
++                            "configure_draft_decode_update",
++                            None,
++                        )
++                        if configure is not None:
++                            configure(
++                                self.input_buffers.positions,
++                                self.input_buffers.seq_lens,
++                                block_tables.slot_mappings[group.kv_cache_group_id],
++                                self.input_buffers.query_start_loc,
++                            )
++                            configured += 1
++                # The parent set_attn configured this before the V4.1 builders
++                # opted in; recompute after installing the in-graph hook.
++                self._configure_decode_metadata_update()
++                logger.info(
++                    "DSpark in-place metadata: configured %d metadata builders; "
++                    "supports_decode_metadata_update=%s",
++                    configured,
++                    self.supports_decode_metadata_update,
++                )
+             install_ascend_dflash_input_preparation()
+ 
+     def _prepare_draft_dcp_metadata_inputs(

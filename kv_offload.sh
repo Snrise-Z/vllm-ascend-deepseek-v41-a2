@@ -172,7 +172,7 @@ kv_offload_require_tree_fix() {
     echo "       三种处理："
     echo "         ① 挂补丁仓库的树（v0300/v0320/v0340 分支由上游代码满足；rc2 基座由 0101 补丁满足）："
     echo "              SRC_ROOT=<补丁仓库>/<tree 目录> bash $0"
-    echo "         ② rc2 基座可把 patches/0101-kvpool-mrv2-resume.patch 加回 series.conf"
+    echo "         ② rc2 基座可从 archive/ 恢复 0101-kvpool-mrv2-resume.patch 到 patches/ 并加入 series.conf"
     echo "         ③ 明知有风险仍要跑：KV_ALLOW_UNFIXED_TREE=1 bash $0"
   } >&2
   exit 8

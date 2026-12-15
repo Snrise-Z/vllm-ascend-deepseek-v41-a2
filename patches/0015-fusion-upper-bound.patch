@@ -1,16 +1,16 @@
 diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
-index d7d7cc2d0..7ff292d5f 100644
+index 011af2b4e..e1536982e 100644
 --- a/vllm_ascend/attention/dsa_v41.py
 +++ b/vllm_ascend/attention/dsa_v41.py
-@@ -35,6 +35,7 @@ from vllm_ascend.ascend_config import get_ascend_config
+@@ -33,6 +33,7 @@ from vllm_ascend import envs
+ from vllm_ascend.ascend_config import get_ascend_config
  from vllm_ascend.attention.dsa_v1 import (
      AscendDSABackend,
-     _aligned_dspark_index_width,
 +    _is_w8a8_dynamic,
      build_dspark_swa_indices,
      dsv4_dsa_overlap_stream,
      get_dspark_num_query_per_req,
-@@ -57,6 +58,7 @@ from vllm_ascend.ops.rope_dsv4 import (
+@@ -54,6 +55,7 @@ from vllm_ascend.ops.rope_dsv4 import (
      get_full_cos_and_sin_dsa_for_layer,
  )
  from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
@@ -18,7 +18,7 @@ index d7d7cc2d0..7ff292d5f 100644
  from vllm_ascend.utils import (
      get_potential_max_tokens,
      npu_stream_switch,
-@@ -510,8 +512,9 @@ class AscendDSAV41Impl:
+@@ -455,8 +457,9 @@ class AscendDSAV41Impl:
              else (None, None)
          )
          if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
@@ -29,7 +29,7 @@ index d7d7cc2d0..7ff292d5f 100644
              if hidden_states.shape[0]:
                  qr = attn.q_norm(attn.wq_a(hidden_states))
                  if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
-@@ -529,7 +532,14 @@ class AscendDSAV41Impl:
+@@ -475,7 +478,14 @@ class AscendDSAV41Impl:
          if q is not None:
              self._apply_rotary(attn, q, cos, sin)
              # Consume local Query RoPE before compression can reuse source tables.
@@ -45,7 +45,7 @@ index d7d7cc2d0..7ff292d5f 100644
          self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
          return q.to(hidden_states.dtype) if q is not None else None, prepared_indexer
  
-@@ -551,7 +561,7 @@ class AscendDSAV41Impl:
+@@ -497,7 +507,7 @@ class AscendDSAV41Impl:
          else:
              self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
  
@@ -54,7 +54,7 @@ index d7d7cc2d0..7ff292d5f 100644
          if not self.role.has_long_context or not self.role.is_index_source:
              return None
          indexer = attn.indexer
-@@ -568,7 +578,14 @@ class AscendDSAV41Impl:
+@@ -514,7 +524,14 @@ class AscendDSAV41Impl:
          main_stream = torch.npu.current_stream()
          aux_stream = dsv4_dsa_overlap_stream()
  
@@ -70,23 +70,7 @@ index d7d7cc2d0..7ff292d5f 100644
          weights_start = main_stream.record_event()
          with npu_stream_switch(aux_stream, enabled=True):
              aux_stream.wait_event(weights_start)
-@@ -607,7 +624,14 @@ class AscendDSAV41Impl:
-         attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
-         return projected
- 
--    def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
-+    def _multistream_qkv(
-+        self,
-+        attn,
-+        hidden_states,
-+        cos,
-+        sin,
-+        swa_metadata,
-+    ):
-         """Overlap Q Vector work with KV Cube work, then reverse their roles.
- 
-         Reuse V1's stream and projection wrappers. V4.1 keeps floating-point
-@@ -644,8 +668,27 @@ class AscendDSAV41Impl:
+@@ -590,8 +607,27 @@ class AscendDSAV41Impl:
              aux_stream.wait_event(part2_start)
              kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
              kv_matmul_done = aux_stream.record_event()
@@ -114,9 +98,9 @@ index d7d7cc2d0..7ff292d5f 100644
 +            qr = attn.q_norm(q_a)
 +            q_b_quant, q_b_scale = wq_b.quantize(qr)
  
-         # Part 3: Q_b matmul (Cube) overlaps fused KV prep/store (Vector).
+         # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
          # A5 prefill/mixed cache publication follows the stream join below.
-@@ -663,9 +706,19 @@ class AscendDSAV41Impl:
+@@ -608,9 +644,19 @@ class AscendDSAV41Impl:
          main_stream.wait_stream(aux_stream)
          if write_cache_on_main:
              self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
@@ -138,10 +122,10 @@ index d7d7cc2d0..7ff292d5f 100644
      def _compress_and_write_caches(
          self, attn, hidden_states, cos, sin, local_metadata, global_metadata, *, prepared_indexer=None
 diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
-index ae98b47ea..49029db32 100644
+index a0d767d7d..f8749bc4f 100644
 --- a/vllm_ascend/envs.py
 +++ b/vllm_ascend/envs.py
-@@ -142,6 +142,21 @@ env_variables: dict[str, Callable[[], Any]] = {
+@@ -122,6 +122,21 @@ env_variables: dict[str, Callable[[], Any]] = {
      # (aic_scalar_ratio 0.57, mac 0.085) and its tiling leaves the vector stage
      # on 6 of 40 cores when bs <= 32.
      "VLLM_ASCEND_V41_HC_PRE_FUSED": lambda: _v41_binary_env("VLLM_ASCEND_V41_HC_PRE_FUSED"),
@@ -160,14 +144,14 @@ index ae98b47ea..49029db32 100644
 +    "VLLM_ASCEND_V41_FUSED_NORM_QUANT": lambda: _v41_binary_env(
 +        "VLLM_ASCEND_V41_FUSED_NORM_QUANT"
 +    ),
-     # Replicate the target and draft input embedding tables on every TP rank.
-     # Embedding lookups then need no per-step TP all-reduce.
-     "VLLM_ASCEND_V41_REPLICATE_EMBEDDINGS": lambda: _v41_binary_env(
+ }
+ 
+ # end-env-vars-definition
 diff --git a/vllm_ascend/models/deepseek_v41/dspark.py b/vllm_ascend/models/deepseek_v41/dspark.py
-index 689488479..3c2e200a5 100644
+index 3b2f43cab..3a88c0a7b 100644
 --- a/vllm_ascend/models/deepseek_v41/dspark.py
 +++ b/vllm_ascend/models/deepseek_v41/dspark.py
-@@ -52,6 +52,7 @@ from vllm_ascend.models.deepseek_v41.model import (
+@@ -51,6 +51,7 @@ from vllm_ascend.models.deepseek_v41.model import (
      DeepseekV41DecoderLayer,
      DeepseekV41LayerRole,
      DeepseekV41SWAAttention,
@@ -175,7 +159,7 @@ index 689488479..3c2e200a5 100644
  )
  from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
  from vllm_ascend.utils import normalize_deepseek_v41_config
-@@ -265,6 +266,11 @@ class DeepseekV41DSparkModel(torch.nn.Module):
+@@ -257,6 +258,11 @@ class DeepseekV41DSparkModel(torch.nn.Module):
          last_layer = self.layers[str(last_layer_idx)]
          last_layer.norm = self.norm
          last_layer.markov_head = self.markov_head
@@ -187,7 +171,7 @@ index 689488479..3c2e200a5 100644
  
      def _store_standard_swa_kv(self, shared_kv, slot_mapping, attn=None):
          if slot_mapping is None or slot_mapping.numel() == 0:
-@@ -307,8 +313,40 @@ class DeepseekV41DSparkModel(torch.nn.Module):
+@@ -299,8 +305,40 @@ class DeepseekV41DSparkModel(torch.nn.Module):
          pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
          pre_mix[:, 0] = 1.0
          last_layer = None
@@ -228,7 +212,7 @@ index 689488479..3c2e200a5 100644
              hidden_states, pre_mix = layer(
                  positions,
                  hidden_states,
-@@ -317,7 +355,20 @@ class DeepseekV41DSparkModel(torch.nn.Module):
+@@ -309,7 +347,20 @@ class DeepseekV41DSparkModel(torch.nn.Module):
                  input_ids=input_ids,
              )
          assert last_layer is not None, "Hyper-connection collapse requires at least one decoder layer"
@@ -251,10 +235,10 @@ index 689488479..3c2e200a5 100644
              hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
          return hidden_states
 diff --git a/vllm_ascend/models/deepseek_v41/indexer.py b/vllm_ascend/models/deepseek_v41/indexer.py
-index a574d373f..e98ece6aa 100644
+index 5cf0029d4..b327fa0f2 100644
 --- a/vllm_ascend/models/deepseek_v41/indexer.py
 +++ b/vllm_ascend/models/deepseek_v41/indexer.py
-@@ -221,8 +221,20 @@ class DeepseekV41Indexer(nn.Module):
+@@ -207,8 +207,20 @@ class DeepseekV41Indexer(nn.Module):
              indices_output=indices_output,
          )
  
@@ -278,10 +262,10 @@ index a574d373f..e98ece6aa 100644
      def project_fused(self, hidden_states, quantized_qr, qr_scale, cos, sin):
          """Reuse the main Q projection's MXFP8 inputs, with no second quantize."""
 diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
-index 5b063adb1..9efad3089 100644
+index 1fe584e28..6b98f382c 100644
 --- a/vllm_ascend/models/deepseek_v41/model.py
 +++ b/vllm_ascend/models/deepseek_v41/model.py
-@@ -84,7 +84,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
+@@ -83,7 +83,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
  from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
  from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
  from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
@@ -290,7 +274,7 @@ index 5b063adb1..9efad3089 100644
  from vllm_ascend.ops.triton.mul_add import muls_add_triton
  from vllm_ascend.utils import (
      get_rotation_path,
-@@ -991,6 +991,63 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
+@@ -982,6 +982,63 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
          torch.ops.vllm.dsa_v41_write_kv(hidden_states, output, self.v41_layer_name)
  
  
@@ -354,7 +338,7 @@ index 5b063adb1..9efad3089 100644
  class DeepseekV41DecoderLayer(nn.Module):
      """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
  
-@@ -1121,6 +1178,87 @@ class DeepseekV41DecoderLayer(nn.Module):
+@@ -1112,6 +1169,87 @@ class DeepseekV41DecoderLayer(nn.Module):
              comb.unsqueeze(0),
          ).squeeze(0)
  
@@ -442,7 +426,7 @@ index 5b063adb1..9efad3089 100644
      def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
          """Project the attention input and write this layer's cache only."""
          assert not self.use_sequence_parallel and self.prefill_context_parallel_size == 1
-@@ -1446,6 +1584,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
+@@ -1435,6 +1573,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                  # ForwardContext, following the same pattern as Ascend DSA ops.
                  static_forward_context[self.decoder_replay_layer_name] = self.decoder_replay_layers
  
@@ -455,7 +439,7 @@ index 5b063adb1..9efad3089 100644
              self._init_routing_input_ids_cache(vllm_config)
              rollback.pop_all()
  
-@@ -2030,10 +2174,20 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
+@@ -1997,10 +2141,20 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
              pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
              pre_mix[:, 0] = 1.0
          last_layer = None
@@ -476,7 +460,7 @@ index 5b063adb1..9efad3089 100644
                  num_late_aux = sum(
                      self.decoder_replay_start <= layer_idx < self.end_layer
                      for layer_idx in self.aux_hidden_state_layers
-@@ -2051,10 +2205,33 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
+@@ -2018,10 +2172,33 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                  last_layer = self.layers[self.end_layer - 1]
                  break
              last_layer = layer
@@ -511,7 +495,7 @@ index 5b063adb1..9efad3089 100644
                  if use_sequence_parallel:
                      aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
                  aux_hidden_states.append(aux_hidden_state)
-@@ -2070,7 +2247,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
+@@ -2037,7 +2214,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                          engram_pending[layer.layer_idx],
                          external=engram_graph_events,
                      )
@@ -520,7 +504,7 @@ index 5b063adb1..9efad3089 100644
                  # Graph captures keep lookup buffers at static capacity; the
                  # model's actual token dimension remains scheduler-dynamic.
                  # SP can copy rows, so shard only after this table is ready.
-@@ -2079,13 +2256,47 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
+@@ -2046,13 +2223,47 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                      lookup = sp_shard(lookup)
                  lookup = lookup[:n]
                  active_mask = token_mask[:n]
@@ -570,7 +554,7 @@ index 5b063adb1..9efad3089 100644
          if not pp_group.is_last_rank:
              if use_sequence_parallel:
                  hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-@@ -2107,15 +2318,71 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
+@@ -2074,15 +2285,71 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
              num_tokens = hidden_states.shape[0]
              self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
  
