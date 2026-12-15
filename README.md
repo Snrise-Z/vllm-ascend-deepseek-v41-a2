@@ -136,6 +136,12 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/health
 | `MULTISTREAM_SHARED_EXPERT` | 1 | 共享专家多流（与 fused MC2 互斥） |
 | `PASSTHRU_ENVS_STR` | 10 个开启 gate + QLI=0 + AIV | 覆盖会整串替换；仅追加时请保留默认 gate 串与 `HCCL_OP_EXPANSION_MODE=AIV` |
 
+默认 `--additional-config` 与长上下文 Agent 实测配置一致：
+`enable_shared_expert_dp=false`、`multistream_overlap_shared_expert=true`、
+`enable_npugraph_ex=true`、`fuse_norm_quant=true`、`fuse_qknorm_rope=true`、
+`fuse_muls_add=true`、`enable_early_nz_warmup=true`。HCCL 默认
+`HCCL_OP_EXPANSION_MODE=AIV`、`HCCL_BUFFSIZE=1024`。
+
 内置 `--enable-prompt-tokens-details`，在 API 响应中返回 `cached_tokens` / `created_cache_tokens`。
 
 ---

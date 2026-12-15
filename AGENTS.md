@@ -250,6 +250,11 @@ V1 的完整内容保存在 `v1` 分支（`3d429b6`），补丁为单文件 1788
 `REPLICATE_EMBEDDINGS`、`DSPARK_REPLICATE_MAIN_PROJ`、`ASYNC_METADATA`、
 `CPU_BINDING_NUMA_LOCAL` 默认均为 `0`。
 
+默认 `--additional-config` 与 host-mode 验收一致：`enable_shared_expert_dp=false`、
+`multistream_overlap_shared_expert=true`、`enable_npugraph_ex=true`、
+`fuse_norm_quant=true`、`fuse_qknorm_rope=true`、`fuse_muls_add=true`、
+`enable_early_nz_warmup=true`；`HCCL_BUFFSIZE` 默认 `1024`。
+
 ---
 
 ## 5. 已知坑与历史事故

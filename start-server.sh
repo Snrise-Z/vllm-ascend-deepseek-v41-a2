@@ -411,12 +411,15 @@ export KV_OFFLOAD
 read -r -a PASSTHRU_ENVS <<< "$PASSTHRU_ENVS_STR"
 
 COMPILATION_JSON="{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[${CUDAGRAPH_SIZES}]}"
-# shared expert 多流（MULTISTREAM_SHARED_EXPERT=1，默认开）：上游镜像自带实现
-# （shared_experts.py，commit e28308c15，在镜像基线 8fde6d4e3 祖先链上），
-# 我们只是打开配置项，不涉及任何补丁。实测 8K→1K 四档每步时延 −1.3~−4.6%，
-# 生效自证 = 日志 `shared_experts.py:180` 的 "Shared expert split computation
-# validation passed"。回退：MULTISTREAM_SHARED_EXPERT=0。
-ADDL_JSON='{"enable_cpu_binding":true,"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false},"multistream_overlap_shared_expert":'"${MULTISTREAM_SHARED_EXPERT:-1}"'}'
+# shared expert 多流（MULTISTREAM_SHARED_EXPERT=1，默认开）与
+# enable_shared_expert_dp=false：不复制共享专家权重、不加额外 all-gather，
+# 保留 KV 容量。实测 8K→1K 四档共享专家多流每步时延 −1.3~−4.6%，生效自证 =
+# 日志 `shared_experts.py:180` 的 "Shared expert split computation validation passed"。
+# 回退：MULTISTREAM_SHARED_EXPERT=0。
+#
+# ascend_compilation_config 与长上下文 Agent host-mode 验收配置保持一致：
+# npugraph_ex + norm/quant、qknorm/rope、muls_add 融合开启；warmup 开启 early NZ。
+ADDL_JSON='{"enable_cpu_binding":true,"enable_shared_expert_dp":false,"multistream_overlap_shared_expert":'"${MULTISTREAM_SHARED_EXPERT:-1}"',"ascend_compilation_config":{"enable_npugraph_ex":true,"fuse_norm_quant":true,"fuse_qknorm_rope":true,"fuse_muls_add":true},"ascend_warmup_config":{"enable_early_nz_warmup":true}}'
 SPEC_JSON="{\"method\":\"dspark\",\"num_speculative_tokens\":${SPEC_TOKENS},\"enforce_eager\":false}"
 MTLOAD_JSON='{"enable_multithread_load":true,"num_threads":128}'
 
@@ -436,6 +439,7 @@ RUN_ARGS=(
   -e VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-3600}"
   -e TASK_QUEUE_ENABLE=1
   -e OMP_NUM_THREADS="${OMP_NUM_THREADS:-10}"
+  -e HCCL_BUFFSIZE="${HCCL_BUFFSIZE:-1024}"
   -e LOCAL_WORLD_SIZE="$TP"
   ${JEMALLOC_EFF:+-e LD_PRELOAD=$JEMALLOC_EFF}
   "${PASSTHRU_ENVS[@]}"
