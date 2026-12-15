@@ -1,0 +1,57 @@
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index a5695db32..e08aadd7e 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -1599,22 +1599,45 @@ class NPUModelRunner(GPUModelRunner):
+         req_ids: list[str],
+     ):
+         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
++        req_id_to_index = self.req_states.req_id_to_index
++        # [SEQ-LENS-VEC] Both loops below ran once per request on every step
++        # with scalar indexing into CPU torch tensors, which costs ~8 us per
++        # element. `.numpy()` is a zero-copy view, so bulk writes stay visible
++        # to the torch views (and to the NumPy view PCP reads). Ported by hand
++        # from upstream vllm-ascend #23492, whose own hunks no longer apply
++        # here: it also changes the signature to take the batch state, which
++        # this tree assembles differently.
++        state_num_computed_np = self.req_states.num_computed_tokens_cpu.numpy()
+ 
+         # Wait for and consume the snapshot only when its producer runs.
+         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
+         if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
+             # Blocks CPU submission until D2H completes; may stall the async pipeline.
+             self.num_computed_tokens_event.synchronize()
+-            for req_id in scheduler_output.scheduled_cached_reqs.req_ids:
+-                req_index = self.req_states.req_id_to_index[req_id]
+-                self.req_states.num_computed_tokens_cpu[req_index] = self.num_computed_tokens_cpu[req_index]
++            cached_req_ids = scheduler_output.scheduled_cached_reqs.req_ids
++            if cached_req_ids:
++                cached_indices = np.fromiter(
++                    (req_id_to_index[req_id] for req_id in cached_req_ids),
++                    dtype=np.int64,
++                    count=len(cached_req_ids),
++                )
++                state_num_computed_np[cached_indices] = self.num_computed_tokens_cpu.numpy()[cached_indices]
+ 
+         # Without a CPU consumer, retain the upstream optimistic upper bound.
+         # prepare_pos_seq_lens still reads exact rejection-corrected NPU state.
+-        for i, req_id in enumerate(req_ids):  # type: ignore
+-            req_index = self.req_states.req_id_to_index[req_id]
+-            num_computed_tokens = self.req_states.num_computed_tokens_cpu[req_index]
+-            self.input_buffers.seq_lens_cpu[i] = num_computed_tokens + num_scheduled_tokens[req_id]
++        num_reqs = len(req_ids)
++        if num_reqs:
++            indices = np.fromiter(
++                (req_id_to_index[req_id] for req_id in req_ids),
++                dtype=np.int64,
++                count=num_reqs,
++            )
++            scheduled = np.fromiter(
++                (num_scheduled_tokens[req_id] for req_id in req_ids),
++                dtype=np.int32,
++                count=num_reqs,
++            )
++            self.input_buffers.seq_lens_cpu.numpy()[:num_reqs] = state_num_computed_np[indices] + scheduled
+ 
+     def _pad_query_start_loc_for_fia(
+         self,

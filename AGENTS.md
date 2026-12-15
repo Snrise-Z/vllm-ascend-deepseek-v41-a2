@@ -3,14 +3,13 @@
 面向接手本仓库的**人或 AI agent**。README 讲「怎么部署」，本文讲「这个仓库内部
 长什么样、改东西时踩哪些坑」。**动手前先读 §1 和 §5。**
 
-基线：`vllm-ascend v0.32.0rc1`（`24487f4f4`）、`vllm v0.32.0`（`5df63a7203`）、
-CANN `9.2.1`、python `3.12.16`。默认启用 Model Runner V2。
+基线（`main` / `v0340`）：`vllm-ascend v0.34.0rc1`（`f76408ca5`）、`vllm v0.34.0`（`62d4bc3c7`）、
+CANN `9.3.0`、python `3.12.13`。默认启用 Model Runner V2。
 
-> **分支 = 基座**。`main`/`v1`/`v2` 挂 `v0.30.0rc2`（`8fde6d4e3`，树目录 `tree/`，
-> PGO 产物在仓库外的 `rc2/pgo/optim/pgo/`）；`v0300` 挂 `v0.30.0`（`c09d3e20b`，
-> 树目录 `tree-v0300/`）；本分支 `v0320` 挂 `v0.32.0rc1`（`24487f4f4`，树目录 `tree-v0320/`）。
-> `v0300` 与本分支的 PGO 都在仓库外的 `rc2/pgo/optim/pgo-3.12.16/`（两个基座 python 同为 3.12.16）。
-> 三个基座的产物并存、互不覆盖。树目录名与 PGO 相对路径都由 `base.conf` 给出。
+> **分支 = 基座**。`main`/`v0340` 挂 `v0.34.0rc1`（树目录 `tree-v0340/`，PGO 用
+> `rc2/pgo/optim/pgo/`）；`v0320` 挂 `v0.32.0rc1`（`24487f4f4`，树目录 `tree-v0320/`）；
+> `v0300` 挂 `v0.30.0`（`c09d3e20b`，树目录 `tree-v0300/`）；`v1`/`v2` 挂 `v0.30.0rc2`。
+> 各基座的树与 PGO 产物并存、互不覆盖。树目录名与 PGO 相对路径都由 `base.conf` 给出。
 > 基座身份唯一来源 = `base.conf`；三个起服入口都从它取值，**不要在别处写死镜像名
 > 或 python 版本号**（写死 python 版本会让 PGO 静默失效，见 §5.1）。
 
@@ -86,12 +85,21 @@ CANN `9.2.1`、python `3.12.16`。默认启用 Model Runner V2。
 
 | Patch | 文件数 | 改动量 | 职责 | 默认 |
 |---|---|---|---|---|
-| `0001-envs-gates.patch` | 1 | +39/−0 | 在 `vllm_ascend/envs.py` 定义 6 个 gate。**没有它其余补丁都不生效**（env 未定义会被 vLLM 忽略） | 启用 |
+| `0001-envs-gates.patch` | 1 | +39/−0 | 在 `vllm_ascend/envs.py` 定义 `_v41_binary_env` 和基础性能 gate（后续补丁继续追加融合/DSpark gate）。**没有它其余 gate 不生效** | 启用 |
 | `0002-dsa-v41.patch` | 1 | +174/−51 | `attention/dsa_v41.py`。V2 主路径：`_sentinel`/`_build_consts` 记忆化、`where(out=)` 原地写回、Triton 槽位映射、QLI no-candidate、槽位链组内复用 | 启用 |
-| `0003-dsa-v1-o-proj-2d.patch` | 1 | +37/−1 | `attention/dsa_v1.py`。`wo_a` 退化 batch matmul → 2D matmul | 启用（改动由 `V41_O_PROJ_2D` 门控，默认关） |
+| `0003-dsa-v1-o-proj-2d.patch` | 1 | +37/−1 | `attention/dsa_v1.py`。`wo_a` 退化 batch matmul → 2D matmul | v0320 启用；v0.34 由上游内置 |
 | `0004-model-opts.patch` | 5 | +172/−12 | 模型侧五项：`engram/layer.py`（wkv TP 分片）、`indexer.py`（QLI）、`model.py`（wkv 分片镜像）、`fused_moe/token_dispatcher.py`（mask-range）、`ops/rope_dsv4.py`（index_select） | 启用 |
 | `0005-packed-cache-slot-mapping-scalar.patch` | 1 | +46/−7 | `ops/triton/packed_cache_slot_mapping.py`。A2 的 AIV 标量单元用软件模拟 64 位整数除法，而这个内核只搬几百字节却 89% 时间在标量管线。改为 int32 计算 + 2 的幂 page 用移位/掩码（page 96/100 保留除法路径，由 constexpr `POW2_PAGE` 门控） | 启用 |
-| `0101-kvpool-mrv2-resume.patch` | 1 | +9/−0 | `pool_scheduler.py`。MRV2 抢占恢复时 `_preempted_req_ids` 未清理，会把错误 block 关联到池 key（**静默算错**）。上游 `6197fec5c` / #19693 的等价修复，2 行 | 启用 |
+| `0007-upstream-21183-dsv41-swa-cache-fusion.patch` | 3 | +217/−10 | `attention/dsa_v41.py` + `ops/triton/dsv41_swa_cache.py`：KV RMSNorm + 交错 RoPE + paged-cache 写入三合一 | 启用 |
+| `0008-wo-a-2d-nz-fix.patch` | 1 | +31/−3 | `ops/linear.py`：`weight_nz_mode=2` 下 BF16 `wo_a` 保持 2D | 启用 |
+| `0009-engram-rotated-gate-a2.patch` | 1 | +7/−0 | A2 启用纯 Triton Engram rotated gate | 启用 |
+| `0010-moe-local-range-mask.patch` | 2 | +75/−5 | MoE 本地专家区间掩码合并为单个 Triton 核 | 启用 |
+| `0011-hc-pre-fused.patch` | 3 | +368/−6 | `HcPre + input RMSNorm` 两个 Triton 核；<=64 token 融合、大 batch 回退 | 启用 |
+| `0012-worker-gc-freeze.patch` | 1 | +12/−0 | warmup 后冻结 worker GC heap | 启用 |
+| `0013-seq-lens-vectorize.patch` | 1 | +30/−7 | `_update_seq_lens_cpu` 标量循环改成 numpy 批量写 | 启用 |
+| `0014-dspark-inplace-metadata.patch` | 13 | +530/−60 | DSpark metadata 在 FULL graph 内原地更新，并合并 Engram TP head gather | 启用 |
+| `0015-fusion-upper-bound.patch` | 7 | +1056/−35 | mHC seam 融合与辅助流重叠、W8A8 `q_norm + dynamic quant` 融合及 indexer 量化复用 | 启用 |
+| `0101-kvpool-mrv2-resume.patch` | 1 | +9/−0 | `pool_scheduler.py`。MRV2 抢占恢复时清理 `_preempted_req_ids` | v1/v2 启用；v0.34 由上游内置 |
 | `vllm.patch` | 1 | +64/−3 | `tokenizers/deepseek_v41_encoding.py`：控制 token 注入（防伪造轮次边界）、空 developer 消息 | 启用 |
 
 > **`0003` 不能因为「V2 默认走 `dsa_v41`」就删掉。** `dsa_v1.py` 在 V2 下确实会被
@@ -179,7 +187,7 @@ git checkout -b replay ours && git rebase base32     # ← 冲突数才是真实
 | `必填项` | `IMAGE`、`MODEL` 必须由环境变量传入 |
 | `可调项` | 24 个默认赋值（其中 ~11 个是用户常调的，见 README §4；其余是 KV 池细节） |
 | `KV 外部池` | `KV_OFFLOAD=1` 才启用，`KV_DRAM_GB` 是**每 rank**不是整机 |
-| `PASSTHRU_ENVS_STR` | 6 个 gate 的 `-e` 串 **+ `HCCL_OP_EXPANSION_MODE=AIV`**（共 7 条）。前 6 条受 gate 定义校验，AIV 那条不受（校验只抓 `VLLM_ASCEND_*=1`）。**改这里要同步改 §6 的说明** |
+| `PASSTHRU_ENVS_STR` | gate 的 `-e` 串 **+ `HCCL_OP_EXPANSION_MODE=AIV`**。`=1` gate 受定义校验，AIV 与 `=0` 不受（校验只抓 `VLLM_ASCEND_*=1`）。**改这里要同步改 README §6** |
 | `已有一个吃 8 卡的容器就别重复起` | 前置拦截 + `ALLOW_FOREIGN` 白名单 |
 | `源码树` | 序列指纹判据 + 从镜像 tar + 按 series apply + 构建产物校验 + gate 定义校验 |
 | `KV 外部池`（第二段） | MetaService 容器起/复用、生成配置、就绪闸门 |
@@ -232,6 +240,15 @@ ACLGraph」，在 V2 由 `query_cudagraph_manager` 原生提供。**传了不报
 所以本分支既不定义也不传。**
 
 V1 的完整内容保存在 `v1` 分支（`3d429b6`），补丁为单文件 1788 行。
+
+### v0.34 当前默认 gate
+
+`start-server.sh` 默认注入：`TRITON_SLOT_MAPPING=1`、`ROPE_INDEX_SELECT=1`、
+`MOE_MASK_RANGE=1`、`ENGRAM_WKV_TP=1`、`ENGRAM_GATHER_MERGE=1`、`HC_PRE_FUSED=1`、
+`HC_SEAM_FUSED=1`、`HC_SEAM_OVERLAP=1`、`FUSED_NORM_QUANT=1`、
+`DSPARK_INPLACE_METADATA=1`、`QLI_NO_CANDIDATE=0` 和 `HCCL_OP_EXPANSION_MODE=AIV`。
+`REPLICATE_EMBEDDINGS`、`DSPARK_REPLICATE_MAIN_PROJ`、`ASYNC_METADATA`、
+`CPU_BINDING_NUMA_LOCAL` 默认均为 `0`。
 
 ---
 
@@ -348,7 +365,7 @@ V1 的完整内容保存在 `v1` 分支（`3d429b6`），补丁为单文件 1788
 
 | 分支 | 基座 | 内容 |
 |---|---|---|
-| `main` / `v0340` | **`v0.34.0rc1` (f76408ca5)** | ★ **当前主线**。CANN 9.3.0 / python 3.12.13 / triton 3.6.0.post2 / memcache 1.3.1。树目录 `tree-v0340/`（`BASE_TREE_DIR`），PGO 用 `rc2/pgo/optim/pgo/`（3.12.13）。4 补丁（`0003` 退役）+ `vllm.patch`，MRV1 移除。**已起服并完成同机 A/B 实测** |
+| `main` / `v0340` | **`v0.34.0rc1` (f76408ca5)** | ★ **当前主线**。CANN 9.3.0 / python 3.12.13 / triton 3.6.0.post2 / memcache 1.3.1。树目录 `tree-v0340/`（`BASE_TREE_DIR`），PGO 用 `rc2/pgo/optim/pgo/`（3.12.13）。13 补丁 + `vllm.patch`，MRV1 移除；长上下文融合默认开启并完成 32K/64K/128K 验收 |
 | `v0320` | `v0.32.0rc1` (24487f4f4) | 历史基座归档。CANN 9.2.1 / python 3.12.16 / triton 3.6.0.post2。树目录 `tree-v0320/`，PGO 用 `rc2/pgo/optim/pgo-3.12.16/`。5 补丁 + `vllm.patch` |
 | `v0300` | `v0.30.0` (c09d3e20b) | 历史基座归档。树目录 `tree-v0300/`，PGO 同上。5 补丁 + `vllm.patch` |
 | `v2` | `v0.30.0rc2` (8fde6d4e3) | 原 `v0.30.0rc2` 基线归档（6 补丁含 `0101`，`tree/`） |

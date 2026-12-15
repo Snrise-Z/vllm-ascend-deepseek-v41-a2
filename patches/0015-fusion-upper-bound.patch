@@ -1,0 +1,1360 @@
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+index d7d7cc2d0..7ff292d5f 100644
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -35,6 +35,7 @@ from vllm_ascend.ascend_config import get_ascend_config
+ from vllm_ascend.attention.dsa_v1 import (
+     AscendDSABackend,
+     _aligned_dspark_index_width,
++    _is_w8a8_dynamic,
+     build_dspark_swa_indices,
+     dsv4_dsa_overlap_stream,
+     get_dspark_num_query_per_req,
+@@ -57,6 +58,7 @@ from vllm_ascend.ops.rope_dsv4 import (
+     get_full_cos_and_sin_dsa_for_layer,
+ )
+ from vllm_ascend.ops.triton.c2_ring_metadata import build_c2_ring_metadata
++import vllm_ascend.ops.triton.rms_norm_quant  # noqa: F401,E402
+ from vllm_ascend.utils import (
+     get_potential_max_tokens,
+     npu_stream_switch,
+@@ -510,8 +512,9 @@ class AscendDSAV41Impl:
+             else (None, None)
+         )
+         if hidden_states.shape[0] and self.multistream_dsv4_dsa_overlap:
+-            q, qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
++            q, qr, prepared_qr = self._multistream_qkv(attn, hidden_states, cos, sin, local_metadata.swa)
+         else:
++            prepared_qr = None
+             if hidden_states.shape[0]:
+                 qr = attn.q_norm(attn.wq_a(hidden_states))
+                 if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
+@@ -529,7 +532,14 @@ class AscendDSAV41Impl:
+         if q is not None:
+             self._apply_rotary(attn, q, cos, sin)
+             # Consume local Query RoPE before compression can reuse source tables.
+-            prepared_indexer = self._prepare_indexer_inputs(attn, hidden_states, qr, cos, sin)
++            prepared_indexer = self._prepare_indexer_inputs(
++                attn,
++                hidden_states,
++                qr,
++                cos,
++                sin,
++                qr_prepared=prepared_qr,
++            )
+         self._prepare_compressed_cache(attn, hidden_states, cos, sin, local_metadata, global_metadata, prepared_indexer)
+         return q.to(hidden_states.dtype) if q is not None else None, prepared_indexer
+ 
+@@ -551,7 +561,7 @@ class AscendDSAV41Impl:
+         else:
+             self._quantize_indexer_query(attn, prepared_indexer, local_metadata)
+ 
+-    def _prepare_indexer_inputs(self, attn, hidden_states, qr, cos, sin):
++    def _prepare_indexer_inputs(self, attn, hidden_states, qr, cos, sin, *, qr_prepared=None):
+         if not self.role.has_long_context or not self.role.is_index_source:
+             return None
+         indexer = attn.indexer
+@@ -568,7 +578,14 @@ class AscendDSAV41Impl:
+         main_stream = torch.npu.current_stream()
+         aux_stream = dsv4_dsa_overlap_stream()
+ 
+-        query = indexer.project_query(qr)
++        if qr_prepared is None:
++            query = indexer.project_query(qr)
++        else:
++            query = indexer.project_query(
++                qr,
++                quantized_qr=qr_prepared[0],
++                qr_scale=qr_prepared[1],
++            )
+         weights_start = main_stream.record_event()
+         with npu_stream_switch(aux_stream, enabled=True):
+             aux_stream.wait_event(weights_start)
+@@ -607,7 +624,14 @@ class AscendDSAV41Impl:
+         attn.dsa_attn.dsa_attn.impl._forward_o_proj(padded, projected)
+         return projected
+ 
+-    def _multistream_qkv(self, attn, hidden_states, cos, sin, swa_metadata):
++    def _multistream_qkv(
++        self,
++        attn,
++        hidden_states,
++        cos,
++        sin,
++        swa_metadata,
++    ):
+         """Overlap Q Vector work with KV Cube work, then reverse their roles.
+ 
+         Reuse V1's stream and projection wrappers. V4.1 keeps floating-point
+@@ -644,8 +668,27 @@ class AscendDSAV41Impl:
+             aux_stream.wait_event(part2_start)
+             kv = wkv.matmul(kv_quant, kv_scale, bias=attn.wkv.bias)
+             kv_matmul_done = aux_stream.record_event()
+-        qr = attn.q_norm(q_a)
+-        q_b_quant, q_b_scale = wq_b.quantize(qr)
++        wq_b_is_w8a8 = _is_w8a8_dynamic(attn.wq_b)
++        need_qr_bf16 = (
++            self.role.is_index_source
++            and attn.indexer is not None
++            and getattr(attn.indexer, "fused_prologue_qw", None) is None
++        )
++        fused_norm_quant = (
++            envs.VLLM_ASCEND_V41_FUSED_NORM_QUANT
++            and wq_b_is_w8a8
++            and not getattr(attn.q_norm, "bias_loaded", False)
++        )
++        if fused_norm_quant:
++            qr, q_b_quant, q_b_scale = torch.ops.vllm.rms_norm_dynamic_quant(
++                q_a,
++                attn.q_norm.weight,
++                attn.eps,
++                need_qr_bf16,
++            )
++        else:
++            qr = attn.q_norm(q_a)
++            q_b_quant, q_b_scale = wq_b.quantize(qr)
+ 
+         # Part 3: Q_b matmul (Cube) overlaps fused KV prep/store (Vector).
+         # A5 prefill/mixed cache publication follows the stream join below.
+@@ -663,9 +706,19 @@ class AscendDSAV41Impl:
+         main_stream.wait_stream(aux_stream)
+         if write_cache_on_main:
+             self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
++        prepared_qr = None
+         if self.role.is_index_source and attn.indexer.fused_prologue_qw is not None:
+             qr = (q_b_quant, q_b_scale)
+-        return q, qr
++        elif (
++            fused_norm_quant
++            and self.role.is_index_source
++            and attn.indexer is not None
++            and _is_w8a8_dynamic(attn.indexer.wq_b)
++        ):
++            # The main attention wq_b already quantized qr.  Reuse that
++            # exact INT8 tensor/scale for the replicated indexer wq_b.
++            prepared_qr = (q_b_quant, q_b_scale)
++        return q, qr, prepared_qr
+ 
+     def _compress_and_write_caches(
+         self, attn, hidden_states, cos, sin, local_metadata, global_metadata, *, prepared_indexer=None
+diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
+index ae98b47ea..49029db32 100644
+--- a/vllm_ascend/envs.py
++++ b/vllm_ascend/envs.py
+@@ -142,6 +142,21 @@ env_variables: dict[str, Callable[[], Any]] = {
+     # (aic_scalar_ratio 0.57, mac 0.085) and its tiling leaves the vector stage
+     # on 6 of 40 cores when bs <= 32.
+     "VLLM_ASCEND_V41_HC_PRE_FUSED": lambda: _v41_binary_env("VLLM_ASCEND_V41_HC_PRE_FUSED"),
++    # Fuse each mHC post seam with the carried-pre-mix collapse and RMSNorm,
++    # and overlap the next sublayer's gate projection on a dedicated stream.
++    # This removes the HcPost->HcPre serialization that otherwise keeps 86
++    # gate pairs plus 86 post ops on the decode critical path.
++    "VLLM_ASCEND_V41_HC_SEAM_FUSED": lambda: _v41_binary_env("VLLM_ASCEND_V41_HC_SEAM_FUSED"),
++    # Experimental split for the fused seam: keep the gate projection on the
++    # main stream to isolate numerical/graph issues from cross-stream overlap.
++    "VLLM_ASCEND_V41_HC_SEAM_OVERLAP": lambda: _v41_binary_env(
++        "VLLM_ASCEND_V41_HC_SEAM_OVERLAP"
++    ),
++    # Fuse W8A8 attention input preparation: q_norm emits BF16 (when the
++    # indexer needs it) and INT8 + per-token scale in one Triton pass.
++    "VLLM_ASCEND_V41_FUSED_NORM_QUANT": lambda: _v41_binary_env(
++        "VLLM_ASCEND_V41_FUSED_NORM_QUANT"
++    ),
+     # Replicate the target and draft input embedding tables on every TP rank.
+     # Embedding lookups then need no per-step TP all-reduce.
+     "VLLM_ASCEND_V41_REPLICATE_EMBEDDINGS": lambda: _v41_binary_env(
+diff --git a/vllm_ascend/models/deepseek_v41/dspark.py b/vllm_ascend/models/deepseek_v41/dspark.py
+index 689488479..3c2e200a5 100644
+--- a/vllm_ascend/models/deepseek_v41/dspark.py
++++ b/vllm_ascend/models/deepseek_v41/dspark.py
+@@ -52,6 +52,7 @@ from vllm_ascend.models.deepseek_v41.model import (
+     DeepseekV41DecoderLayer,
+     DeepseekV41LayerRole,
+     DeepseekV41SWAAttention,
++    _hc_seam_pipeline_enabled,
+ )
+ from vllm_ascend.ops.rope_dsv4 import get_cos_and_sin_dsa
+ from vllm_ascend.utils import normalize_deepseek_v41_config
+@@ -265,6 +266,11 @@ class DeepseekV41DSparkModel(torch.nn.Module):
+         last_layer = self.layers[str(last_layer_idx)]
+         last_layer.norm = self.norm
+         last_layer.markov_head = self.markov_head
++        self._hc_seam_pipeline = _hc_seam_pipeline_enabled(
++            self.layers.values(),
++            config,
++            vllm_config.parallel_config,
++        )
+ 
+     def _store_standard_swa_kv(self, shared_kv, slot_mapping, attn=None):
+         if slot_mapping is None or slot_mapping.numel() == 0:
+@@ -307,8 +313,40 @@ class DeepseekV41DSparkModel(torch.nn.Module):
+         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
+         pre_mix[:, 0] = 1.0
+         last_layer = None
++        pending_hc = None
+         for layer in self.layers.values():
+             last_layer = layer
++            if self._hc_seam_pipeline:
++                if pending_hc is None:
++                    layer_hidden = hidden_states
++                    current_pre_mix = pre_mix
++                    x_attn = None
++                else:
++                    prev_residual, prev_out, prev_post, prev_comb, prev_pre = pending_hc
++                    current_pre_mix = prev_pre
++                    layer_hidden, x_attn = layer.hc_post_collapse_norm(
++                        prev_residual,
++                        prev_out,
++                        prev_post,
++                        prev_comb,
++                        prev_pre,
++                        layer.input_layernorm,
++                        apply_norm=True,
++                    )
++                if x_attn is None:
++                    x_attn = layer.hc_collapse_norm(
++                        layer_hidden,
++                        current_pre_mix,
++                        layer.input_layernorm,
++                    )
++                pending_hc = layer.forward_with_prepared_input(
++                    positions,
++                    layer_hidden,
++                    x_attn,
++                    None,
++                    input_ids=input_ids,
++                )
++                continue
+             hidden_states, pre_mix = layer(
+                 positions,
+                 hidden_states,
+@@ -317,7 +355,20 @@ class DeepseekV41DSparkModel(torch.nn.Module):
+                 input_ids=input_ids,
+             )
+         assert last_layer is not None, "Hyper-connection collapse requires at least one decoder layer"
+-        hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
++        if self._hc_seam_pipeline:
++            assert pending_hc is not None
++            prev_residual, prev_out, prev_post, prev_comb, prev_pre = pending_hc
++            _, hidden_states = last_layer.hc_post_collapse_norm(
++                prev_residual,
++                prev_out,
++                prev_post,
++                prev_comb,
++                prev_pre,
++                last_layer.norm,
++                apply_norm=False,
++            )
++        else:
++            hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
+         if self.use_sequence_parallel_moe:
+             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+         return hidden_states
+diff --git a/vllm_ascend/models/deepseek_v41/indexer.py b/vllm_ascend/models/deepseek_v41/indexer.py
+index a574d373f..e98ece6aa 100644
+--- a/vllm_ascend/models/deepseek_v41/indexer.py
++++ b/vllm_ascend/models/deepseek_v41/indexer.py
+@@ -221,8 +221,20 @@ class DeepseekV41Indexer(nn.Module):
+             indices_output=indices_output,
+         )
+ 
+-    def project_query(self, qr):
+-        return self._output(self.wq_b, qr).unflatten(-1, (self.n_heads, self.width))
++    def project_query(self, qr, *, quantized_qr=None, qr_scale=None):
++        if quantized_qr is not None:
++            assert qr_scale is not None
++            query = torch_npu.npu_quant_matmul(
++                quantized_qr,
++                self.wq_b.weight,
++                self.wq_b.weight_scale,
++                pertoken_scale=qr_scale,
++                bias=None,
++                output_dtype=qr.dtype,
++            )
++        else:
++            query = self._output(self.wq_b, qr)
++        return query.unflatten(-1, (self.n_heads, self.width))
+ 
+     def project_fused(self, hidden_states, quantized_qr, qr_scale, cos, sin):
+         """Reuse the main Q projection's MXFP8 inputs, with no second quantize."""
+diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
+index 5b063adb1..9efad3089 100644
+--- a/vllm_ascend/models/deepseek_v41/model.py
++++ b/vllm_ascend/models/deepseek_v41/model.py
+@@ -84,7 +84,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
+ from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
+ from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
+ from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
+-import vllm_ascend.ops.triton.hc_pre_fused  # noqa: F401  (registers torch.ops.vllm.hc_pre_gated)
++import vllm_ascend.ops.triton.hc_pre_fused  # noqa: F401,E402
+ from vllm_ascend.ops.triton.mul_add import muls_add_triton
+ from vllm_ascend.utils import (
+     get_rotation_path,
+@@ -991,6 +991,63 @@ class DeepseekV41Attention(DeepseekV41SWAAttention):
+         torch.ops.vllm.dsa_v41_write_kv(hidden_states, output, self.v41_layer_name)
+ 
+ 
++def _hc_seam_pipeline_enabled(
++    layers,
++    config,
++    parallel_config: ParallelConfig,
++    *,
++    decoder_replay_layers=None,
++) -> bool:
++    """Whether the deferred/fused mHC seam is valid for this model topology."""
++    if not ascend_envs.VLLM_ASCEND_V41_HC_SEAM_FUSED:
++        return False
++    if config.hc_mult != 4:
++        return False
++    if getattr(parallel_config, "use_sequence_parallel_moe", False):
++        return False
++    if parallel_config.pipeline_parallel_size != 1:
++        return False
++    if getattr(parallel_config, "use_ubatching", False):
++        return False
++    for layer in layers:
++        if isinstance(layer, PPMissingLayer):
++            continue
++        for norm_name in ("input_layernorm", "post_attention_layernorm"):
++            norm = getattr(layer, norm_name, None)
++            if norm is None or getattr(norm, "bias_loaded", False):
++                return False
++    return True
++
++
++def _launch_hc_gate_params(
++    residual: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    *,
++    hc_mult: int,
++    hc_sinkhorn_iters: int,
++    norm_eps: float,
++    hc_eps: float,
++):
++    """Start the next sublayer's mHC gate projection (optionally overlapped)."""
++    op = (
++        torch.ops.vllm.hc_pre_gate_params_overlap
++        if ascend_envs.VLLM_ASCEND_V41_HC_SEAM_OVERLAP
++        else torch.ops.vllm.hc_pre_gate_params
++    )
++    return op(
++        residual,
++        hc_fn,
++        hc_scale,
++        hc_base,
++        hc_mult,
++        hc_sinkhorn_iters,
++        norm_eps,
++        hc_eps,
++    )
++
++
+ class DeepseekV41DecoderLayer(nn.Module):
+     """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
+ 
+@@ -1121,6 +1178,87 @@ class DeepseekV41DecoderLayer(nn.Module):
+             comb.unsqueeze(0),
+         ).squeeze(0)
+ 
++    def hc_post_sync(self, x, residual, post, comb):
++        return torch.ops.vllm.hc_post_sync(
++            residual,
++            x,
++            post,
++            comb,
++            self.hc_mult,
++        )
++
++    def hc_collapse_norm(self, x, pre_mix, norm):
++        return torch.ops.vllm.hc_collapse_norm(
++            x,
++            pre_mix,
++            norm.weight,
++            self.hc_mult,
++            norm.variance_epsilon,
++        )
++
++    def hc_post_collapse_norm(self, residual, x, post, comb, pre_mix, norm, *, apply_norm=True):
++        return torch.ops.vllm.hc_post_collapse_norm(
++            residual,
++            x,
++            post,
++            comb,
++            pre_mix,
++            norm.weight,
++            self.hc_mult,
++            apply_norm,
++            norm.variance_epsilon,
++        )
++
++    def forward_with_prepared_input(
++        self,
++        positions,
++        residual,
++        x,
++        llama_4_scaling=None,
++        input_ids=None,
++    ):
++        """Run one layer whose attention input was prepared by the prior seam.
++
++        Gate projections run on a dedicated stream while attention/MLP execute
++        on the main stream.  The seam fuses HcPost with the carried-pre-mix
++        collapse and next RMSNorm, then returns the deferred FFN state instead
++        of materializing the final HcPost.  The caller completes that seam at
++        the next layer (or at the model epilogue).
++        """
++        attn_post, attn_comb, attn_pre = _launch_hc_gate_params(
++            residual,
++            self.hc_attn_fn,
++            self.hc_attn_scale,
++            self.hc_attn_base,
++            hc_mult=self.hc_mult,
++            hc_sinkhorn_iters=self.hc_sinkhorn_iters,
++            norm_eps=self.norm_eps,
++            hc_eps=self.hc_eps,
++        )
++        x = self.self_attn(positions, x, llama_4_scaling)
++        residual, x = self.hc_post_collapse_norm(
++            residual,
++            x,
++            attn_post,
++            attn_comb,
++            attn_pre,
++            self.post_attention_layernorm,
++            apply_norm=True,
++        )
++
++        ffn_post, ffn_comb, ffn_pre = _launch_hc_gate_params(
++            residual,
++            self.hc_ffn_fn,
++            self.hc_ffn_scale,
++            self.hc_ffn_base,
++            hc_mult=self.hc_mult,
++            hc_sinkhorn_iters=self.hc_sinkhorn_iters,
++            norm_eps=self.norm_eps,
++            hc_eps=self.hc_eps,
++        )
++        x = self.mlp(x, input_ids=input_ids, already_sequence_parallel=False)
++        return residual, x, ffn_post, ffn_comb, ffn_pre
++
+     def write_kv(self, hidden_states, pre_mix, positions, input_ids=None):
+         """Project the attention input and write this layer's cache only."""
+         assert not self.use_sequence_parallel and self.prefill_context_parallel_size == 1
+@@ -1446,6 +1584,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
+                 # ForwardContext, following the same pattern as Ascend DSA ops.
+                 static_forward_context[self.decoder_replay_layer_name] = self.decoder_replay_layers
+ 
++            self._hc_seam_pipeline = _hc_seam_pipeline_enabled(
++                self.layers,
++                config,
++                vllm_config.parallel_config,
++                decoder_replay_layers=self.decoder_replay_layers,
++            )
+             self._init_routing_input_ids_cache(vllm_config)
+             rollback.pop_all()
+ 
+@@ -2030,10 +2174,20 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
+             pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
+             pre_mix[:, 0] = 1.0
+         last_layer = None
++        pending_hc = None
+         aux_hidden_states = get_pp_transport_tensors(intermediate_tensors, PPTransportDataType.AUX_HIDDEN_STATES)
+         for layer in islice(self.layers, self.start_layer, self.end_layer):
+             if self.decoder_replay_layers is not None and layer.layer_idx == self.decoder_replay_start:
+                 assert self.decoder_replay_layer_name is not None
++                if self._hc_seam_pipeline and pending_hc is not None:
++                    assert last_layer is not None
++                    prev_residual, prev_out, prev_post, prev_comb, prev_pre = pending_hc
++                    # The replay custom op carries completed HC states across
++                    # its boundary.  Materialize only HcPost here; the tail
++                    # immediately resumes the fused seam internally.
++                    hidden_states = last_layer.hc_post_sync(prev_out, prev_residual, prev_post, prev_comb)
++                    pre_mix = prev_pre
++                    pending_hc = None
+                 num_late_aux = sum(
+                     self.decoder_replay_start <= layer_idx < self.end_layer
+                     for layer_idx in self.aux_hidden_state_layers
+@@ -2051,10 +2205,33 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
+                 last_layer = self.layers[self.end_layer - 1]
+                 break
+             last_layer = layer
++            if self._hc_seam_pipeline:
++                if pending_hc is None:
++                    layer_hidden = hidden_states
++                    current_pre_mix = pre_mix
++                    x_attn = None
++                else:
++                    prev_residual, prev_out, prev_post, prev_comb, prev_pre = pending_hc
++                    current_pre_mix = prev_pre
++                    if layer.engram is not None:
++                        layer_hidden = layer.hc_post_sync(prev_out, prev_residual, prev_post, prev_comb)
++                        x_attn = None
++                    else:
++                        layer_hidden, x_attn = layer.hc_post_collapse_norm(
++                            prev_residual,
++                            prev_out,
++                            prev_post,
++                            prev_comb,
++                            prev_pre,
++                            layer.input_layernorm,
++                            apply_norm=True,
++                        )
++            else:
++                layer_hidden = hidden_states
+             # Checkpoint IDs are zero-based. Capture the residual entering
+             # the selected layer, before its Engram and attention updates.
+             if layer.layer_idx in self.aux_hidden_state_layers:
+-                aux_hidden_state = hidden_states.mean(dim=1)
++                aux_hidden_state = layer_hidden.mean(dim=1)
+                 if use_sequence_parallel:
+                     aux_hidden_state = sp_all_gather(aux_hidden_state)[:full_num_tokens]
+                 aux_hidden_states.append(aux_hidden_state)
+@@ -2070,7 +2247,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
+                         engram_pending[layer.layer_idx],
+                         external=engram_graph_events,
+                     )
+-                n = hidden_states.shape[0]
++                n = layer_hidden.shape[0]
+                 # Graph captures keep lookup buffers at static capacity; the
+                 # model's actual token dimension remains scheduler-dynamic.
+                 # SP can copy rows, so shard only after this table is ready.
+@@ -2079,13 +2256,47 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
+                     lookup = sp_shard(lookup)
+                 lookup = lookup[:n]
+                 active_mask = token_mask[:n]
+-                hidden_states[:n] = layer.engram(
+-                    hidden_states[:n],
++                layer_hidden[:n] = layer.engram(
++                    layer_hidden[:n],
+                     lookup,
+                     active_mask,
+                     self.engram_rotation if self.engram_rotated else None,
+                 )
++            if self._hc_seam_pipeline:
++                if x_attn is None:
++                    x_attn = layer.hc_collapse_norm(
++                        layer_hidden,
++                        current_pre_mix,
++                        layer.input_layernorm,
++                    )
++                pending_hc = layer.forward_with_prepared_input(
++                    positions,
++                    layer_hidden,
++                    x_attn,
++                    None,
++                    input_ids=input_ids,
++                )
++                continue
++            hidden_states = layer_hidden
+             hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, None, input_ids=input_ids)
++        if self._hc_seam_pipeline and pending_hc is not None:
++            assert pending_hc is not None and pp_group.is_last_rank
++            prev_residual, prev_out, prev_post, prev_comb, prev_pre = pending_hc
++            completed_hidden, hidden_states = last_layer.hc_post_collapse_norm(
++                prev_residual,
++                prev_out,
++                prev_post,
++                prev_comb,
++                prev_pre,
++                self.norm,
++                apply_norm=True,
++            )
++            if self._mtp_hidden_buffer is not None:
++                num_tokens = completed_hidden.shape[0]
++                self._mtp_hidden_buffer[:num_tokens].copy_(completed_hidden.flatten(1))
++            if aux_hidden_states:
++                return hidden_states, aux_hidden_states
++            return hidden_states
+         if not pp_group.is_last_rank:
+             if use_sequence_parallel:
+                 hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+@@ -2107,15 +2318,71 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
+             num_tokens = hidden_states.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
+ 
+-        hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
+-        if use_sequence_parallel and self._mtp_hidden_buffer is None:
+-            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+-        hidden_states = self.norm(hidden_states)
++        if self._hc_seam_pipeline and pending_hc is None:
++            # Replay returned a completed HcPost state; fuse its final
++            # carried-pre-mix collapse with the model's output RMSNorm.
++            hidden_states = torch.ops.vllm.hc_collapse_norm(
++                hidden_states,
++                pre_mix,
++                self.norm.weight,
++                self.hc_mult,
++                self.norm.variance_epsilon,
++            )
++        else:
++            hidden_states = last_layer.hc_collapse(hidden_states, pre_mix)
++            if use_sequence_parallel and self._mtp_hidden_buffer is None:
++                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
++            hidden_states = self.norm(hidden_states)
+         if aux_hidden_states:
+             return hidden_states, aux_hidden_states
+         return hidden_states
+ 
+     def _run_replay_layers(self, hidden_states, pre_mix, positions, input_ids):
++        if self._hc_seam_pipeline:
++            aux = []
++            last_layer = None
++            pending_hc = None
++            for layer_idx in range(self.decoder_replay_start, self.end_layer):
++                layer = self.layers[layer_idx]
++                last_layer = layer
++                if pending_hc is None:
++                    layer_hidden = hidden_states
++                    current_pre_mix = pre_mix
++                    x_attn = layer.hc_collapse_norm(
++                        layer_hidden,
++                        current_pre_mix,
++                        layer.input_layernorm,
++                    )
++                else:
++                    prev_residual, prev_out, prev_post, prev_comb, prev_pre = pending_hc
++                    current_pre_mix = prev_pre
++                    layer_hidden, x_attn = layer.hc_post_collapse_norm(
++                        prev_residual,
++                        prev_out,
++                        prev_post,
++                        prev_comb,
++                        prev_pre,
++                        layer.input_layernorm,
++                        apply_norm=True,
++                    )
++                if layer.layer_idx in self.aux_hidden_state_layers:
++                    residual = layer_hidden.mean(dim=1)
++                    if self.use_sequence_parallel:
++                        residual = sp_all_gather(residual)[: positions.shape[0]]
++                    aux.append(residual)
++                pending_hc = layer.forward_with_prepared_input(
++                    positions,
++                    layer_hidden,
++                    x_attn,
++                    None,
++                    input_ids=input_ids,
++                )
++            assert last_layer is not None and pending_hc is not None
++            prev_residual, prev_out, prev_post, prev_comb, prev_pre = pending_hc
++            hidden_states = last_layer.hc_post_sync(prev_out, prev_residual, prev_post, prev_comb)
++            pre_mix = prev_pre
++            return hidden_states, pre_mix, *aux
++
+         aux = []
+         for layer_idx in range(self.decoder_replay_start, self.end_layer):
+             layer = self.layers[layer_idx]
+diff --git a/vllm_ascend/ops/triton/hc_pre_fused.py b/vllm_ascend/ops/triton/hc_pre_fused.py
+index 8135c0c6d..e1a0c66c1 100644
+--- a/vllm_ascend/ops/triton/hc_pre_fused.py
++++ b/vllm_ascend/ops/triton/hc_pre_fused.py
+@@ -28,6 +28,8 @@ import torch
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.torch_utils import direct_register_custom_op
+ 
++from vllm_ascend import envs as ascend_envs
++
+ POST_MULT_VALUE = 2.0
+ # Above this the aclnn op wins: its tiling switches away from one row per core
+ # at bs > 32 and its AscendC inner loop vectorises the Sinkhorn step across
+@@ -44,9 +46,24 @@ POST_MULT_VALUE = 2.0
+ # straight from mix_partial instead of slicing one flat tile with a one-hot
+ # (-1 to -7 us).
+ MAX_FUSED_HC_PRE_TOKENS = 64
++# The fused post/collapse/norm kernel streams one destination stream at a
++# time and stays under the A2 192 KB UB limit.  It remains faster than the
++# eager chain through the largest decode graph bucket (192 tokens).
++MAX_FUSED_HC_POST_TOKENS = 192
+ MIX_BLOCK_K = 512
+ MIX_KSPLIT = 8
+ TOKEN_BLOCK = 32
++_MHC_OVERLAP_STREAM = None
++
++
++def hc_overlap_stream():
++    """Dedicated aux stream for mHC gate projection overlap."""
++    global _MHC_OVERLAP_STREAM
++    if _MHC_OVERLAP_STREAM is None:
++        import torch_npu
++
++        _MHC_OVERLAP_STREAM = torch_npu.npu.Stream()
++    return _MHC_OVERLAP_STREAM
+ 
+ 
+ @triton.jit(do_not_specialize=["num_tokens"])
+@@ -109,6 +126,7 @@ def _hc_pre_gates_kernel(
+     RMS_EPS: tl.constexpr,
+     HAS_PREMIX: tl.constexpr,
+     HAS_NORM: tl.constexpr,
++    HAS_LAYER_INPUT: tl.constexpr,
+     BLOCK_D: tl.constexpr,
+ ):
+     """Gates, Sinkhorn, collapse and input RMSNorm for one token."""
+@@ -149,23 +167,114 @@ def _hc_pre_gates_kernel(
+     tl.store(post_out + token * HC + lanes, post)
+     tl.store(comb_out + token * HC * HC + square, comb)
+ 
+-    columns_d = tl.arange(0, BLOCK_D)
+-    collapsed = tl.zeros([BLOCK_D], tl.float32)
+-    for lane in range(HC):
+-        if HAS_PREMIX:
+-            weight = tl.load(pre_mix + token * HC + lane)
+-        else:
+-            weight = tl.load(pre_out + token * HC + lane)
+-        collapsed += tl.load(x + token * HC * D + lane * D + columns_d).to(tl.float32) * weight
+-    # The unfused path materialises bf16 before the norm reads it back.
++    if HAS_LAYER_INPUT:
++        columns_d = tl.arange(0, BLOCK_D)
++        collapsed = tl.zeros([BLOCK_D], tl.float32)
++        for lane in range(HC):
++            if HAS_PREMIX:
++                weight = tl.load(pre_mix + token * HC + lane)
++            else:
++                weight = tl.load(pre_out + token * HC + lane)
++            collapsed += tl.load(x + token * HC * D + lane * D + columns_d).to(tl.float32) * weight
++        # The unfused path materialises bf16 before the norm reads it back.
++        collapsed = collapsed.to(tl.bfloat16).to(tl.float32)
++        if HAS_NORM:
++            collapsed = (
++                collapsed
++                * tl.rsqrt(tl.sum(collapsed * collapsed, axis=0) / D + RMS_EPS)
++                * tl.load(norm_weight + columns_d).to(tl.float32)
++            )
++        tl.store(y + token * D + columns_d, collapsed.to(tl.bfloat16))
++
++
++@triton.jit(do_not_specialize=["num_tokens"])
++def _hc_collapse_norm_kernel(
++    x,
++    pre_mix,
++    norm_weight,
++    y,
++    num_tokens,
++    HC: tl.constexpr,
++    H: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++    RMS_EPS: tl.constexpr,
++):
++    """Carried-pre-mix collapse followed by RMSNorm for one token."""
++    token = tl.program_id(0)
++    if token >= num_tokens:
++        return
++    cols = tl.arange(0, BLOCK_H)
++    mask = cols < H
++    collapsed = tl.zeros([BLOCK_H], tl.float32)
++    for lane in tl.static_range(0, HC):
++        weight = tl.load(pre_mix + token * HC + lane)
++        collapsed += tl.load(x + (token * HC + lane) * H + cols, mask=mask, other=0.0).to(tl.float32) * weight
+     collapsed = collapsed.to(tl.bfloat16).to(tl.float32)
++    inv_rms = tl.rsqrt(tl.sum(collapsed * collapsed, axis=0) / H + RMS_EPS)
++    weight = tl.load(norm_weight + cols, mask=mask, other=0.0).to(tl.float32)
++    tl.store(y + token * H + cols, (collapsed * inv_rms * weight).to(tl.bfloat16), mask=mask)
++
++
++@triton.jit(do_not_specialize=["num_tokens"])
++def _mhc_post_collapse_norm_kernel(
++    residual,
++    x,
++    post,
++    comb,
++    pre_mix,
++    norm_weight,
++    residual_out,
++    y,
++    num_tokens,
++    HC: tl.constexpr,
++    H: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++    RMS_EPS: tl.constexpr,
++    HAS_NORM: tl.constexpr,
++):
++    """Fused `HcPost + collapse(pre_mix) + RMSNorm` for one token.
++
++    Keep the four residual inputs and the sublayer output in BF16, form one
++    FP32 destination stream at a time, and fold its BF16-rounded value into
++    the collapse accumulator.  This matches the eager BF16 boundaries while
++    remaining below A2's 192 KB UB limit.
++    """
++    token = tl.program_id(0)
++    if token >= num_tokens:
++        return
++    cols = tl.arange(0, BLOCK_H)
++    mask = cols < H
++    base = token * HC * H
++    x_token = token * H
++
++    xt = tl.load(x + x_token + cols, mask=mask, other=0.0)
++    f0 = tl.load(residual + base + cols, mask=mask, other=0.0)
++    f1 = tl.load(residual + base + H + cols, mask=mask, other=0.0)
++    f2 = tl.load(residual + base + 2 * H + cols, mask=mask, other=0.0)
++    f3 = tl.load(residual + base + 3 * H + cols, mask=mask, other=0.0)
++    c = comb + token * HC * HC
++    p = pre_mix + token * HC
++    collapsed = tl.zeros([BLOCK_H], tl.float32)
++
++    for dst in tl.static_range(0, HC):
++        g = (
++            tl.load(post + token * HC + dst) * xt.to(tl.float32)
++            + tl.load(c + 0 * HC + dst) * f0.to(tl.float32)
++            + tl.load(c + 1 * HC + dst) * f1.to(tl.float32)
++            + tl.load(c + 2 * HC + dst) * f2.to(tl.float32)
++            + tl.load(c + 3 * HC + dst) * f3.to(tl.float32)
++        ).to(tl.bfloat16)
++        tl.store(residual_out + base + dst * H + cols, g, mask=mask)
++        collapsed += tl.load(p + dst) * g.to(tl.float32)
++
++    collapsed = collapsed.to(tl.bfloat16)
+     if HAS_NORM:
+-        collapsed = (
+-            collapsed
+-            * tl.rsqrt(tl.sum(collapsed * collapsed, axis=0) / D + RMS_EPS)
+-            * tl.load(norm_weight + columns_d).to(tl.float32)
+-        )
+-    tl.store(y + token * D + columns_d, collapsed.to(tl.bfloat16))
++        collapsed_f32 = collapsed.to(tl.float32)
++        inv_rms = tl.rsqrt(tl.sum(collapsed_f32 * collapsed_f32, axis=0) / H + RMS_EPS)
++        weight = tl.load(norm_weight + cols, mask=mask, other=0.0).to(tl.float32)
++        tl.store(y + x_token + cols, (collapsed_f32 * inv_rms * weight).to(tl.bfloat16), mask=mask)
++    else:
++        tl.store(y + x_token + cols, collapsed, mask=mask)
+ 
+ 
+ def hc_pre_split(k: int) -> tuple[int, int]:
+@@ -242,11 +351,137 @@ def hc_pre_fused(
+         RMS_EPS=rms_eps,
+         HAS_PREMIX=pre_mix is not None,
+         HAS_NORM=norm_weight is not None,
++        HAS_LAYER_INPUT=True,
+         BLOCK_D=dim,
+     )
+     return y, post, comb, pre
+ 
+ 
++def hc_pre_gate_params_fused(
++    x: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    *,
++    hc_sinkhorn_iters: int,
++    norm_eps: float,
++    hc_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Compute only the pre/post/Sinkhorn gates; no residual collapse."""
++    tokens, hc_mult, dim = x.shape
++    k = hc_mult * dim
++    mix = (2 + hc_mult) * hc_mult
++    ksplit, block_k = hc_pre_split(k)
++    mix_partial = torch.empty(ksplit * tokens, mix, dtype=torch.float32, device=x.device)
++    square_partial = torch.empty(ksplit * tokens, dtype=torch.float32, device=x.device)
++    post = torch.empty(tokens, hc_mult, dtype=torch.float32, device=x.device)
++    comb = torch.empty(tokens, hc_mult, hc_mult, dtype=torch.float32, device=x.device)
++    pre = torch.empty(tokens, hc_mult, dtype=torch.float32, device=x.device)
++    block_t = min(TOKEN_BLOCK, max(8, triton.next_power_of_2(tokens)))
++    _hc_pre_mixes_kernel[(ksplit, triton.cdiv(tokens, block_t))](
++        x,
++        hc_fn,
++        mix_partial,
++        square_partial,
++        tokens,
++        K=k,
++        MIX=mix,
++        KSPLIT=ksplit,
++        BLOCK_T=block_t,
++        BLOCK_K=block_k,
++    )
++    # The layer-input pointers are compile-time dead: x is reused for the
++    # unused BF16 norm-weight/y slots and pre_out for the unused premix slot.
++    _hc_pre_gates_kernel[(tokens,)](
++        x,
++        mix_partial,
++        square_partial,
++        hc_scale,
++        hc_base,
++        pre,
++        x,
++        x,
++        post,
++        comb,
++        pre,
++        tokens,
++        HC=hc_mult,
++        D=dim,
++        MIX=mix,
++        KSPLIT=ksplit,
++        ITERS=hc_sinkhorn_iters,
++        NORM_EPS=norm_eps,
++        HC_EPS=hc_eps,
++        POST_MULT=POST_MULT_VALUE,
++        RMS_EPS=0.0,
++        HAS_PREMIX=False,
++        HAS_NORM=False,
++        HAS_LAYER_INPUT=False,
++        BLOCK_D=dim,
++    )
++    return post, comb, pre
++
++
++def hc_collapse_norm_fused(
++    x: torch.Tensor,
++    pre_mix: torch.Tensor,
++    norm_weight: torch.Tensor,
++    rms_eps: float,
++) -> torch.Tensor:
++    tokens, hc_mult, dim = x.shape
++    y = torch.empty(tokens, dim, dtype=x.dtype, device=x.device)
++    if tokens:
++        _hc_collapse_norm_kernel[(tokens,)](
++            x,
++            pre_mix,
++            norm_weight,
++            y,
++            tokens,
++            HC=hc_mult,
++            H=dim,
++            BLOCK_H=dim,
++            RMS_EPS=rms_eps,
++            num_warps=16,
++            enable_fp_fusion=False,
++        )
++    return y
++
++
++def hc_post_collapse_norm_fused(
++    residual: torch.Tensor,
++    x: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    pre_mix: torch.Tensor,
++    norm_weight: torch.Tensor,
++    apply_norm: bool,
++    rms_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    tokens, hc_mult, dim = residual.shape
++    residual_out = torch.empty_like(residual)
++    y = torch.empty(tokens, dim, dtype=residual.dtype, device=residual.device)
++    if tokens:
++        _mhc_post_collapse_norm_kernel[(tokens,)](
++            residual,
++            x,
++            post,
++            comb,
++            pre_mix,
++            norm_weight,
++            residual_out,
++            y,
++            tokens,
++            HC=hc_mult,
++            H=dim,
++            BLOCK_H=dim,
++            RMS_EPS=rms_eps,
++            HAS_NORM=apply_norm,
++            num_warps=16,
++            enable_fp_fusion=False,
++        )
++    return residual_out, y
++
++
+ def _hc_pre_gated_impl(
+     x: torch.Tensor,
+     hc_fn: torch.Tensor,
+@@ -326,3 +561,251 @@ direct_register_custom_op(
+     mutates_args=[],
+     dispatch_key="PrivateUse1",
+ )
++
++
++def _hc_pre_gate_params_impl(
++    x: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    hc_mult: int,
++    hc_sinkhorn_iters: int,
++    norm_eps: float,
++    hc_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    if x.shape[0] <= MAX_FUSED_HC_PRE_TOKENS:
++        return hc_pre_gate_params_fused(
++            x,
++            hc_fn,
++            hc_scale,
++            hc_base,
++            hc_sinkhorn_iters=hc_sinkhorn_iters,
++            norm_eps=norm_eps,
++            hc_eps=hc_eps,
++        )
++    y, post, comb, pre = torch.ops._C_ascend.npu_hc_pre_v3(
++        x,
++        hc_fn,
++        hc_scale,
++        hc_base,
++        None,
++        hc_mult=hc_mult,
++        hc_sinkhorn_iters=hc_sinkhorn_iters,
++        norm_eps=norm_eps,
++        hc_eps=hc_eps,
++    )
++    del y
++    return post, comb, pre
++
++
++def _hc_pre_gate_params_fake(
++    x: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    hc_mult: int,
++    hc_sinkhorn_iters: int,
++    norm_eps: float,
++    hc_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    del hc_fn, hc_scale, hc_base, hc_sinkhorn_iters, norm_eps, hc_eps
++    tokens = x.shape[0]
++    float32 = {"dtype": torch.float32, "device": x.device}
++    return (
++        torch.empty(tokens, hc_mult, **float32),
++        torch.empty(tokens, hc_mult, hc_mult, **float32),
++        torch.empty(tokens, hc_mult, **float32),
++    )
++
++
++direct_register_custom_op(
++    op_name="hc_pre_gate_params",
++    op_func=_hc_pre_gate_params_impl,
++    fake_impl=_hc_pre_gate_params_fake,
++    mutates_args=[],
++    dispatch_key="PrivateUse1",
++)
++
++
++def _hc_pre_gate_params_overlap_impl(
++    x: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    hc_mult: int,
++    hc_sinkhorn_iters: int,
++    norm_eps: float,
++    hc_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Launch the gate projection on the dedicated stream and return async.
++
++    Keeping the stream switch inside this opaque custom op is required:
++    TorchAir's FX parser cannot resolve a Python ``torch.npu.Stream`` object
++    in ``torch.npu.set_stream``.  Consumers join via the corresponding
++    ``hc_post_collapse_norm`` / ``hc_post_sync`` custom ops.
++    """
++    main = torch.npu.current_stream()
++    aux = hc_overlap_stream()
++    aux.wait_stream(main)
++    with torch.npu.stream(aux):
++        post, comb, pre = _hc_pre_gate_params_impl(
++            x,
++            hc_fn,
++            hc_scale,
++            hc_base,
++            hc_mult,
++            hc_sinkhorn_iters,
++            norm_eps,
++            hc_eps,
++        )
++    post.record_stream(main)
++    comb.record_stream(main)
++    pre.record_stream(main)
++    return post, comb, pre
++
++
++direct_register_custom_op(
++    op_name="hc_pre_gate_params_overlap",
++    op_func=_hc_pre_gate_params_overlap_impl,
++    fake_impl=_hc_pre_gate_params_fake,
++    mutates_args=[],
++    dispatch_key="PrivateUse1",
++)
++
++
++def _hc_collapse_norm_impl(
++    x: torch.Tensor,
++    pre_mix: torch.Tensor,
++    norm_weight: torch.Tensor,
++    hc_mult: int,
++    rms_eps: float,
++) -> torch.Tensor:
++    if x.shape[0] <= MAX_FUSED_HC_POST_TOKENS and hc_mult == 4:
++        return hc_collapse_norm_fused(x, pre_mix, norm_weight, rms_eps)
++    import torch_npu
++
++    collapsed = (pre_mix.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype)
++    return torch_npu.npu_rms_norm(collapsed, norm_weight, epsilon=rms_eps)[0]
++
++
++def _hc_collapse_norm_fake(
++    x: torch.Tensor,
++    pre_mix: torch.Tensor,
++    norm_weight: torch.Tensor,
++    hc_mult: int,
++    rms_eps: float,
++) -> torch.Tensor:
++    del pre_mix, norm_weight, hc_mult, rms_eps
++    return torch.empty(x.shape[0], x.shape[2], dtype=x.dtype, device=x.device)
++
++
++direct_register_custom_op(
++    op_name="hc_collapse_norm",
++    op_func=_hc_collapse_norm_impl,
++    fake_impl=_hc_collapse_norm_fake,
++    mutates_args=[],
++    dispatch_key="PrivateUse1",
++)
++
++
++def _hc_post_collapse_norm_impl(
++    residual: torch.Tensor,
++    x: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    pre_mix: torch.Tensor,
++    norm_weight: torch.Tensor,
++    hc_mult: int,
++    apply_norm: bool,
++    rms_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    if ascend_envs.VLLM_ASCEND_V41_HC_SEAM_OVERLAP:
++        torch.npu.current_stream().wait_stream(hc_overlap_stream())
++    if residual.shape[0] <= MAX_FUSED_HC_POST_TOKENS and hc_mult == 4:
++        return hc_post_collapse_norm_fused(
++            residual,
++            x,
++            post,
++            comb,
++            pre_mix,
++            norm_weight,
++            apply_norm,
++            rms_eps,
++        )
++    import torch_npu
++
++    residual_out = torch.ops._C_ascend.npu_hc_post(
++        x.unsqueeze(0),
++        residual.unsqueeze(0),
++        post.unsqueeze(0),
++        comb.unsqueeze(0),
++    ).squeeze(0)
++    collapsed = (pre_mix.unsqueeze(-1) * residual_out.float()).sum(-2).to(residual_out.dtype)
++    if apply_norm:
++        collapsed = torch_npu.npu_rms_norm(collapsed, norm_weight, epsilon=rms_eps)[0]
++    return residual_out, collapsed
++
++
++def _hc_post_collapse_norm_fake(
++    residual: torch.Tensor,
++    x: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    pre_mix: torch.Tensor,
++    norm_weight: torch.Tensor,
++    hc_mult: int,
++    apply_norm: bool,
++    rms_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    del x, post, comb, pre_mix, norm_weight, hc_mult, apply_norm, rms_eps
++    return (
++        torch.empty_like(residual),
++        torch.empty(residual.shape[0], residual.shape[2], dtype=residual.dtype, device=residual.device),
++    )
++
++
++direct_register_custom_op(
++    op_name="hc_post_collapse_norm",
++    op_func=_hc_post_collapse_norm_impl,
++    fake_impl=_hc_post_collapse_norm_fake,
++    mutates_args=[],
++    dispatch_key="PrivateUse1",
++)
++
++
++def _hc_post_sync_impl(
++    residual: torch.Tensor,
++    x: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    hc_mult: int,
++) -> torch.Tensor:
++    """Join an overlapped gate projection, then materialize HcPost alone."""
++    if ascend_envs.VLLM_ASCEND_V41_HC_SEAM_OVERLAP:
++        torch.npu.current_stream().wait_stream(hc_overlap_stream())
++    return torch.ops._C_ascend.npu_hc_post(
++        x.unsqueeze(0),
++        residual.unsqueeze(0),
++        post.unsqueeze(0),
++        comb.unsqueeze(0),
++    ).squeeze(0)
++
++
++def _hc_post_sync_fake(
++    residual: torch.Tensor,
++    x: torch.Tensor,
++    post: torch.Tensor,
++    comb: torch.Tensor,
++    hc_mult: int,
++) -> torch.Tensor:
++    del x, post, comb, hc_mult
++    return torch.empty_like(residual)
++
++
++direct_register_custom_op(
++    op_name="hc_post_sync",
++    op_func=_hc_post_sync_impl,
++    fake_impl=_hc_post_sync_fake,
++    mutates_args=[],
++    dispatch_key="PrivateUse1",
++)
+diff --git a/vllm_ascend/ops/triton/rms_norm_quant.py b/vllm_ascend/ops/triton/rms_norm_quant.py
+new file mode 100644
+index 000000000..0fbd377f5
+--- /dev/null
++++ b/vllm_ascend/ops/triton/rms_norm_quant.py
+@@ -0,0 +1,140 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Fused RMSNorm plus INT8 dynamic quantization for decode activations.
++
++The W8A8 attention path runs ``q_norm`` immediately followed by the
++``wq_b`` input quantizer.  Both traverse the same BF16 row, so one kernel can
++materialize the BF16-normalized tensor (still needed by an index-source
++layer's indexer) and the INT8 tensor/scale in a single pass.
++
++The quantization expression follows ``npu_dynamic_quant``: the normalized
++value is first rounded to BF16, then the FP32 absolute maximum and reciprocal
++scale are computed with round-to-nearest division and RINT before clamping.
++"""
++
++from __future__ import annotations
++
++import torch
++from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
++
++MAX_FUSED_TOKENS = 64
++MAX_FUSED_DIM = 2048
++QUANT_MAX = 127.0
++
++
++@triton.jit(do_not_specialize=["num_tokens"])
++def _rms_norm_dynamic_quant_kernel(
++    x,
++    weight,
++    normed_out,
++    quant_out,
++    scale_out,
++    num_tokens,
++    D: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++    EPS: tl.constexpr,
++    QUANT_MAX: tl.constexpr,
++    EMIT_NORMED: tl.constexpr,
++):
++    token = tl.program_id(0)
++    if token >= num_tokens:
++        return
++    cols = tl.arange(0, BLOCK_D)
++    mask = cols < D
++    xf = tl.load(x + token * D + cols, mask=mask, other=0.0).to(tl.float32)
++    inverse_rms = tl.rsqrt(tl.sum(xf * xf, axis=0) / D + EPS)
++    weight_f = tl.load(weight + cols, mask=mask, other=0.0).to(tl.float32)
++    normed = (xf * inverse_rms * weight_f).to(tl.bfloat16)
++
++    if EMIT_NORMED:
++        tl.store(normed_out + token * D + cols, normed, mask=mask)
++
++    normed_f = normed.to(tl.float32)
++    abs_max = tl.max(tl.abs(normed_f), axis=0)
++    scale = tl.div_rn(abs_max, QUANT_MAX)
++    divisor = tl.where(scale > 0.0, scale, 1.0)
++    normalized = tl.div_rn(normed_f, divisor)
++    quantized = tl.extra.cann.libdevice.nearbyint(normalized)
++    quantized = tl.minimum(tl.maximum(quantized, -QUANT_MAX), QUANT_MAX).to(tl.int8)
++    tl.store(quant_out + token * D + cols, quantized, mask=mask)
++    tl.store(scale_out + token, scale)
++
++
++def rms_norm_dynamic_quant(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    eps: float,
++    *,
++    emit_normed: bool,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    tokens, dim = x.shape
++    normed = torch.empty_like(x) if emit_normed else torch.empty(0, dtype=x.dtype, device=x.device)
++    quantized = torch.empty(tokens, dim, dtype=torch.int8, device=x.device)
++    scale = torch.empty(tokens, dtype=torch.float32, device=x.device)
++    if tokens:
++        block_d = triton.next_power_of_2(dim)
++        _rms_norm_dynamic_quant_kernel[(tokens,)](
++            x,
++            weight,
++            normed if emit_normed else x,
++            quantized,
++            scale,
++            tokens,
++            D=dim,
++            BLOCK_D=block_d,
++            EPS=eps,
++            QUANT_MAX=QUANT_MAX,
++            EMIT_NORMED=emit_normed,
++            num_warps=8,
++            enable_fp_fusion=False,
++        )
++    return normed, quantized, scale
++
++
++def _rms_norm_dynamic_quant_impl(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    eps: float,
++    emit_normed: bool,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    tokens, dim = x.shape
++    if tokens <= MAX_FUSED_TOKENS and dim <= MAX_FUSED_DIM:
++        return rms_norm_dynamic_quant(x, weight, eps, emit_normed=emit_normed)
++
++    import torch_npu
++
++    normed = torch_npu.npu_rms_norm(x, weight, epsilon=eps)[0]
++    quantized, scale = torch_npu.npu_dynamic_quant(normed, dst_type=torch.int8)
++    if not emit_normed:
++        normed = torch.empty(0, dtype=x.dtype, device=x.device)
++    return normed, quantized, scale
++
++
++def _rms_norm_dynamic_quant_fake(
++    x: torch.Tensor,
++    weight: torch.Tensor,
++    eps: float,
++    emit_normed: bool,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    del weight, eps
++    tokens, dim = x.shape
++    normed = (
++        torch.empty(tokens, dim, dtype=x.dtype, device=x.device)
++        if emit_normed
++        else torch.empty(0, dtype=x.dtype, device=x.device)
++    )
++    return (
++        normed,
++        torch.empty(tokens, dim, dtype=torch.int8, device=x.device),
++        torch.empty(tokens, dtype=torch.float32, device=x.device),
++    )
++
++
++direct_register_custom_op(
++    op_name="rms_norm_dynamic_quant",
++    op_func=_rms_norm_dynamic_quant_impl,
++    fake_impl=_rms_norm_dynamic_quant_fake,
++    mutates_args=[],
++    dispatch_key="PrivateUse1",
++)

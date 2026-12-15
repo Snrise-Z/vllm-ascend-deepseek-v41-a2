@@ -1,0 +1,448 @@
+diff --git a/vllm_ascend/envs.py b/vllm_ascend/envs.py
+index 8f1e359c4..590648ae6 100644
+--- a/vllm_ascend/envs.py
++++ b/vllm_ascend/envs.py
+@@ -137,6 +137,11 @@ env_variables: dict[str, Callable[[], Any]] = {
+     # weight on every rank. Same per-element arithmetic, lower HBM footprint.
+     # Not sensitive.
+     "VLLM_ASCEND_V41_ENGRAM_WKV_TP": lambda: _v41_binary_env("VLLM_ASCEND_V41_ENGRAM_WKV_TP"),
++    # Replace `aclnnHcPre` plus the layer's input RMSNorm with two Triton
++    # kernels for decode-sized batches. The op is scalar bound at small batch
++    # (aic_scalar_ratio 0.57, mac 0.085) and its tiling leaves the vector stage
++    # on 6 of 40 cores when bs <= 32.
++    "VLLM_ASCEND_V41_HC_PRE_FUSED": lambda: _v41_binary_env("VLLM_ASCEND_V41_HC_PRE_FUSED"),
+ }
+ 
+ # end-env-vars-definition
+diff --git a/vllm_ascend/models/deepseek_v41/model.py b/vllm_ascend/models/deepseek_v41/model.py
+index b2064b115..f9ecec12b 100644
+--- a/vllm_ascend/models/deepseek_v41/model.py
++++ b/vllm_ascend/models/deepseek_v41/model.py
+@@ -83,6 +83,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
+ from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
+ from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
+ from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
++import vllm_ascend.ops.triton.hc_pre_fused  # noqa: F401  (registers torch.ops.vllm.hc_pre_gated)
+ from vllm_ascend.ops.triton.mul_add import muls_add_triton
+ from vllm_ascend.utils import (
+     get_rotation_path,
+@@ -1079,6 +1080,34 @@ class DeepseekV41DecoderLayer(nn.Module):
+             hc_eps=self.hc_eps,
+         )
+ 
++    def hc_pre_norm(self, x, hc_fn, hc_scale, hc_base, norm, pre_mix=None):
++        """`hc_pre` with the sublayer's input RMSNorm folded into one kernel.
++
++        [HC-PRE-FUSED] `aclnnHcPre` is scalar bound at decode batch sizes
++        (aic_scalar_ratio 0.57 against aic_mac_ratio 0.085, and its tiling puts
++        one row per core below bs 32), so two Triton kernels replace it plus
++        the RmsNorm that always follows: 35.3 -> 18.7 us at 6 tokens on 910B3,
++        `y` bit-identical and the gates within 2e-4 relative. The custom op
++        hides the token-count branch from the compiler. A norm that loaded a
++        bias (anti_method m4) keeps the eager path.
++        """
++        if ascend_envs.VLLM_ASCEND_V41_HC_PRE_FUSED and not getattr(norm, "bias_loaded", False):
++            return torch.ops.vllm.hc_pre_gated(
++                x,
++                hc_fn,
++                hc_scale,
++                hc_base,
++                pre_mix,
++                norm.weight,
++                self.hc_mult,
++                self.hc_sinkhorn_iters,
++                self.norm_eps,
++                self.hc_eps,
++                norm.variance_epsilon,
++            )
++        y, post, comb, pre = self.hc_pre(x, hc_fn, hc_scale, hc_base, pre_mix)
++        return norm(y), post, comb, pre
++
+     def hc_post(self, x, residual, post, comb):
+         return torch.ops._C_ascend.npu_hc_post(
+             x.unsqueeze(0),
+@@ -1091,14 +1120,14 @@ class DeepseekV41DecoderLayer(nn.Module):
+         """Project the attention input and write this layer's cache only."""
+         assert not self.use_sequence_parallel and self.prefill_context_parallel_size == 1
+         del positions, input_ids
+-        x, _, _, _ = self.hc_pre(
++        x, _, _, _ = self.hc_pre_norm(
+             hidden_states,
+             self.hc_attn_fn,
+             self.hc_attn_scale,
+             self.hc_attn_base,
++            self.input_layernorm,
+             pre_mix,
+         )
+-        x = self.input_layernorm(x)
+         self.self_attn.write_kv(x)
+ 
+     def forward(
+@@ -1111,14 +1140,14 @@ class DeepseekV41DecoderLayer(nn.Module):
+     ):
+         use_sequence_parallel = getattr(self, "use_sequence_parallel", False)
+         residual = hidden_states
+-        x, attn_post, attn_comb, attn_pre = self.hc_pre(
++        x, attn_post, attn_comb, attn_pre = self.hc_pre_norm(
+             hidden_states,
+             self.hc_attn_fn,
+             self.hc_attn_scale,
+             self.hc_attn_base,
++            self.input_layernorm,
+             pre_mix,
+         )
+-        x = self.input_layernorm(x)
+         if use_sequence_parallel:
+             x = sp_all_gather(x)[: positions.shape[0]]
+         x = self.self_attn(positions, x, llama_4_scaling)
+@@ -1127,14 +1156,14 @@ class DeepseekV41DecoderLayer(nn.Module):
+         hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
+ 
+         residual = hidden_states
+-        x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
++        x, ffn_post, ffn_comb, ffn_pre = self.hc_pre_norm(
+             hidden_states,
+             self.hc_ffn_fn,
+             self.hc_ffn_scale,
+             self.hc_ffn_base,
++            self.post_attention_layernorm,
+             attn_pre,
+         )
+-        x = self.post_attention_layernorm(x)
+         x = self.mlp(
+             x,
+             input_ids=input_ids,
+diff --git a/vllm_ascend/ops/triton/hc_pre_fused.py b/vllm_ascend/ops/triton/hc_pre_fused.py
+new file mode 100644
+index 000000000..8135c0c6d
+--- /dev/null
++++ b/vllm_ascend/ops/triton/hc_pre_fused.py
+@@ -0,0 +1,328 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Fused mHC pre-gate: mix GEMV, gates, Sinkhorn, collapse and input RMSNorm.
++
++`aclnnHcPre` costs 33.5 us per call and runs 86 times per decode step (2.88 ms)
++on 910B3.  Its profile counters show why: aic_scalar_ratio 0.57 and
++aiv_scalar_ratio 0.30 against aic_mac_ratio 0.085 and aic_mte2_ratio 0.10, so
++the time is loop and address overhead, not work.  The host tiling confirms it -
++at `bs <= 32` the op takes ORIGINAL_TILING_KEY with one row per core, leaving
++the vector stage on 6 of 40 cores.
++
++Two Triton kernels instead:
++
++* `_hc_pre_mixes_kernel` computes `mixes = x @ fn.T` plus `sum(x*x)` as a
++  K-split `tl.dot` on the cube.  It reads the checkpoint's `[mix, k]` weight
++  directly - a strided tile load costs the same as a pre-transposed one
++  (8.32 vs 8.28 us measured), so no loader hook is needed.
++* `_hc_pre_gates_kernel` reduces the K-split partials and does the rest per
++  token: pre/post sigmoids, the Sinkhorn-normalised comb matrix, the hc_mult
++  way collapse and - fused in - the layer's input RMSNorm.
++
++Measured on 910B3 at 6 tokens (NPU graph replay, tools/bench_hc_triton.py):
++33.5 + 5.1 us (HcPre + RmsNorm) -> 16 us, with a bit-identical `y` and the
++gates within 2e-4 relative (fp32 summation order).
++"""
++
++import torch
++from vllm.triton_utils import tl, triton
++from vllm.utils.torch_utils import direct_register_custom_op
++
++POST_MULT_VALUE = 2.0
++# Above this the aclnn op wins: its tiling switches away from one row per core
++# at bs > 32 and its AscendC inner loop vectorises the Sinkhorn step across
++# rows. Measured speedup vs aclnn+RmsNorm on 910B3: 1.91x at 1 token, 1.88x at
++# 6, 1.95x at 32, 1.28x at 64, 0.88x at 192.
++#
++# The cap is a property of this Triton backend, not a missing optimisation.
++# Three ways of amortising the chain were measured and all three are slower
++# than what is here (docs/fusion-round.md section 8): carrying BLOCK_T tokens
++# through one [BLOCK_T, HC, HC] tile (3D reductions lower to a serial loop over
++# the leading axis, so cost tracks BLOCK_T and not the token count), running
++# the chain as a tl.dot against constant one-hot matrices (~1.35 us of cube
++# latency per dependent matmul, 8x worse), and reading the three mix regions
++# straight from mix_partial instead of slicing one flat tile with a one-hot
++# (-1 to -7 us).
++MAX_FUSED_HC_PRE_TOKENS = 64
++MIX_BLOCK_K = 512
++MIX_KSPLIT = 8
++TOKEN_BLOCK = 32
++
++
++@triton.jit(do_not_specialize=["num_tokens"])
++def _hc_pre_mixes_kernel(
++    x,
++    hc_fn,
++    mix_partial,
++    square_partial,
++    num_tokens,
++    K: tl.constexpr,
++    MIX: tl.constexpr,
++    KSPLIT: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    """Partial `x @ fn.T` and `sum(x*x)` for one K slice and one token tile."""
++    split = tl.program_id(0)
++    tile = tl.program_id(1)
++    tokens = tile * BLOCK_T + tl.arange(0, BLOCK_T)
++    token_valid = tokens < num_tokens
++    mixes = tl.arange(0, MIX)
++    rows_per_split: tl.constexpr = K // KSPLIT
++    accumulator = tl.zeros([BLOCK_T, MIX], tl.float32)
++    squares = tl.zeros([BLOCK_T], tl.float32)
++    for offset in range(split * rows_per_split, split * rows_per_split + rows_per_split, BLOCK_K):
++        columns = offset + tl.arange(0, BLOCK_K)
++        values = tl.load(
++            x + tokens[:, None] * K + columns[None, :], mask=token_valid[:, None], other=0.0
++        ).to(tl.float32)
++        weight = tl.load(hc_fn + mixes[None, :] * K + columns[:, None])
++        accumulator += tl.dot(values, weight)
++        squares += tl.sum(values * values, axis=1)
++    base = (split * num_tokens + tokens)
++    tl.store(mix_partial + base[:, None] * MIX + mixes[None, :], accumulator, mask=token_valid[:, None])
++    tl.store(square_partial + base, squares, mask=token_valid)
++
++
++@triton.jit(do_not_specialize=["num_tokens"])
++def _hc_pre_gates_kernel(
++    x,
++    mix_partial,
++    square_partial,
++    hc_scale,
++    hc_base,
++    pre_mix,
++    norm_weight,
++    y,
++    post_out,
++    comb_out,
++    pre_out,
++    num_tokens,
++    HC: tl.constexpr,
++    D: tl.constexpr,
++    MIX: tl.constexpr,
++    KSPLIT: tl.constexpr,
++    ITERS: tl.constexpr,
++    NORM_EPS: tl.constexpr,
++    HC_EPS: tl.constexpr,
++    POST_MULT: tl.constexpr,
++    RMS_EPS: tl.constexpr,
++    HAS_PREMIX: tl.constexpr,
++    HAS_NORM: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++):
++    """Gates, Sinkhorn, collapse and input RMSNorm for one token."""
++    token = tl.program_id(0)
++    if token >= num_tokens:
++        return
++    splits = tl.arange(0, KSPLIT) * num_tokens + token
++    lanes = tl.arange(0, HC)
++    square = tl.arange(0, HC)[:, None] * HC + tl.arange(0, HC)[None, :]
++
++    mixes = tl.sum(tl.load(mix_partial + splits[:, None] * MIX + tl.arange(0, MIX)[None, :]), axis=0)
++    inverse_rms = tl.rsqrt(tl.sum(tl.load(square_partial + splits), axis=0) / (HC * D) + NORM_EPS)
++    pre_scale = tl.load(hc_scale + 0) * inverse_rms
++    post_scale = tl.load(hc_scale + 1) * inverse_rms
++    comb_scale = tl.load(hc_scale + 2) * inverse_rms
++
++    # mixes is a flat [MIX] tile; select its three regions by one-hot reduction
++    # because Triton cannot slice a tile with a runtime offset.
++    columns = tl.arange(0, MIX)
++    pre_mixes = tl.sum(tl.where(columns[None, :] == lanes[:, None], mixes[None, :], 0.0), axis=1)
++    post_mixes = tl.sum(tl.where(columns[None, :] == (HC + lanes)[:, None], mixes[None, :], 0.0), axis=1)
++    comb_mixes = tl.sum(
++        tl.where(columns[None, None, :] == (2 * HC + square)[:, :, None], mixes[None, None, :], 0.0), axis=2
++    )
++
++    pre = 1.0 / (1.0 + tl.exp(-(pre_mixes * pre_scale + tl.load(hc_base + lanes)))) + HC_EPS
++    post = (1.0 / (1.0 + tl.exp(-(post_mixes * post_scale + tl.load(hc_base + HC + lanes))))) * POST_MULT
++
++    logits = comb_mixes * comb_scale + tl.load(hc_base + 2 * HC + square)
++    comb = tl.exp(logits - tl.max(logits, axis=1)[:, None])
++    comb = comb / tl.sum(comb, axis=1)[:, None] + HC_EPS
++    comb = comb / (tl.sum(comb, axis=0)[None, :] + HC_EPS)
++    for _ in range(ITERS - 1):
++        comb = comb / (tl.sum(comb, axis=1)[:, None] + HC_EPS)
++        comb = comb / (tl.sum(comb, axis=0)[None, :] + HC_EPS)
++
++    tl.store(pre_out + token * HC + lanes, pre)
++    tl.store(post_out + token * HC + lanes, post)
++    tl.store(comb_out + token * HC * HC + square, comb)
++
++    columns_d = tl.arange(0, BLOCK_D)
++    collapsed = tl.zeros([BLOCK_D], tl.float32)
++    for lane in range(HC):
++        if HAS_PREMIX:
++            weight = tl.load(pre_mix + token * HC + lane)
++        else:
++            weight = tl.load(pre_out + token * HC + lane)
++        collapsed += tl.load(x + token * HC * D + lane * D + columns_d).to(tl.float32) * weight
++    # The unfused path materialises bf16 before the norm reads it back.
++    collapsed = collapsed.to(tl.bfloat16).to(tl.float32)
++    if HAS_NORM:
++        collapsed = (
++            collapsed
++            * tl.rsqrt(tl.sum(collapsed * collapsed, axis=0) / D + RMS_EPS)
++            * tl.load(norm_weight + columns_d).to(tl.float32)
++        )
++    tl.store(y + token * D + columns_d, collapsed.to(tl.bfloat16))
++
++
++def hc_pre_split(k: int) -> tuple[int, int]:
++    """K slices and inner block that divide k exactly, largest split first."""
++    for ksplit in (MIX_KSPLIT, 4, 2, 1):
++        for block_k in (MIX_BLOCK_K, 256, 128):
++            if k % (ksplit * block_k) == 0:
++                return ksplit, block_k
++    return 1, 64
++
++
++def hc_pre_fused(
++    x: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    pre_mix: torch.Tensor | None = None,
++    norm_weight: torch.Tensor | None = None,
++    *,
++    hc_sinkhorn_iters: int,
++    norm_eps: float,
++    hc_eps: float,
++    rms_eps: float = 0.0,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Same contract as `torch.ops._C_ascend.npu_hc_pre_v3`.
++
++    With `norm_weight` the returned `y` also carries the layer's input
++    RMSNorm, which removes a second kernel.
++    """
++    tokens, hc_mult, dim = x.shape
++    k = hc_mult * dim
++    mix = (2 + hc_mult) * hc_mult
++    ksplit, block_k = hc_pre_split(k)
++    mix_partial = torch.empty(ksplit * tokens, mix, dtype=torch.float32, device=x.device)
++    square_partial = torch.empty(ksplit * tokens, dtype=torch.float32, device=x.device)
++    y = torch.empty(tokens, dim, dtype=x.dtype, device=x.device)
++    post = torch.empty(tokens, hc_mult, dtype=torch.float32, device=x.device)
++    comb = torch.empty(tokens, hc_mult, hc_mult, dtype=torch.float32, device=x.device)
++    pre = torch.empty(tokens, hc_mult, dtype=torch.float32, device=x.device)
++    block_t = min(TOKEN_BLOCK, max(8, triton.next_power_of_2(tokens)))
++    _hc_pre_mixes_kernel[(ksplit, triton.cdiv(tokens, block_t))](
++        x,
++        hc_fn,
++        mix_partial,
++        square_partial,
++        tokens,
++        K=k,
++        MIX=mix,
++        KSPLIT=ksplit,
++        BLOCK_T=block_t,
++        BLOCK_K=block_k,
++    )
++    _hc_pre_gates_kernel[(tokens,)](
++        x,
++        mix_partial,
++        square_partial,
++        hc_scale,
++        hc_base,
++        pre_mix,
++        norm_weight,
++        y,
++        post,
++        comb,
++        pre,
++        tokens,
++        HC=hc_mult,
++        D=dim,
++        MIX=mix,
++        KSPLIT=ksplit,
++        ITERS=hc_sinkhorn_iters,
++        NORM_EPS=norm_eps,
++        HC_EPS=hc_eps,
++        POST_MULT=POST_MULT_VALUE,
++        RMS_EPS=rms_eps,
++        HAS_PREMIX=pre_mix is not None,
++        HAS_NORM=norm_weight is not None,
++        BLOCK_D=dim,
++    )
++    return y, post, comb, pre
++
++
++def _hc_pre_gated_impl(
++    x: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    pre_mix: torch.Tensor | None,
++    norm_weight: torch.Tensor | None,
++    hc_mult: int,
++    hc_sinkhorn_iters: int,
++    norm_eps: float,
++    hc_eps: float,
++    rms_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Pick the Triton or the aclnn path by token count.
++
++    The branch lives inside a custom op so the compiler sees one opaque call
++    and never specialises the model graph on the token count.
++    """
++    if x.shape[0] <= MAX_FUSED_HC_PRE_TOKENS:
++        return hc_pre_fused(
++            x,
++            hc_fn,
++            hc_scale,
++            hc_base,
++            pre_mix,
++            norm_weight,
++            hc_sinkhorn_iters=hc_sinkhorn_iters,
++            norm_eps=norm_eps,
++            hc_eps=hc_eps,
++            rms_eps=rms_eps,
++        )
++    import torch_npu
++
++    y, post, comb, pre = torch.ops._C_ascend.npu_hc_pre_v3(
++        x,
++        hc_fn,
++        hc_scale,
++        hc_base,
++        pre_mix,
++        hc_mult=hc_mult,
++        hc_sinkhorn_iters=hc_sinkhorn_iters,
++        norm_eps=norm_eps,
++        hc_eps=hc_eps,
++    )
++    if norm_weight is not None:
++        y = torch_npu.npu_rms_norm(y, norm_weight, rms_eps)[0]
++    return y, post, comb, pre
++
++
++def _hc_pre_gated_fake(
++    x: torch.Tensor,
++    hc_fn: torch.Tensor,
++    hc_scale: torch.Tensor,
++    hc_base: torch.Tensor,
++    pre_mix: torch.Tensor | None,
++    norm_weight: torch.Tensor | None,
++    hc_mult: int,
++    hc_sinkhorn_iters: int,
++    norm_eps: float,
++    hc_eps: float,
++    rms_eps: float,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++    tokens, lanes, dim = x.shape
++    float32 = {"dtype": torch.float32, "device": x.device}
++    return (
++        torch.empty(tokens, dim, dtype=x.dtype, device=x.device),
++        torch.empty(tokens, lanes, **float32),
++        torch.empty(tokens, lanes, lanes, **float32),
++        torch.empty(tokens, lanes, **float32),
++    )
++
++
++direct_register_custom_op(
++    op_name="hc_pre_gated",
++    op_func=_hc_pre_gated_impl,
++    fake_impl=_hc_pre_gated_fake,
++    mutates_args=[],
++    dispatch_key="PrivateUse1",
++)

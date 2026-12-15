@@ -1,0 +1,313 @@
+diff --git a/vllm_ascend/attention/dsa_v41.py b/vllm_ascend/attention/dsa_v41.py
+index e388c7759..c38ce93b1 100644
+--- a/vllm_ascend/attention/dsa_v41.py
++++ b/vllm_ascend/attention/dsa_v41.py
+@@ -19,6 +19,7 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+ from vllm.config import VllmConfig
+ from vllm.forward_context import get_forward_context
+ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
++from vllm.triton_utils import HAS_TRITON
+ from vllm.utils.torch_utils import direct_register_custom_op
+ from vllm.v1.attention.backend import (
+     AttentionBackend,
+@@ -48,6 +49,7 @@ from vllm_ascend.core.kv_cache_interface import (
+     get_kv_cache_compression_ratio,
+ )
+ from vllm_ascend.device.device_op import DeviceOperator
++from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+ from vllm_ascend.models.deepseek_v41.cache_config import STATE_RING_ROWS
+ from vllm_ascend.ops.rope_dsv4 import (
+     get_cos_and_sin_dsa,
+@@ -67,6 +69,22 @@ from vllm_ascend.worker.device_metadata import (
+ )
+ 
+ V41_METADATA_BUFFER_SIZE = 1024
++MAX_FUSED_DSV41_SWA_TOKENS = 8192
++_SWA_CACHE_FUSION_STATE: list[bool] | None = None
++
++
++def _swa_cache_fusion_available() -> bool:
++    """Whether the fused SWA RMSNorm+RoPE+cache Triton kernel may be used.
++
++    Resolved on first use rather than at import: the hardware profile is not
++    guaranteed to be initialised when this module is imported.
++    """
++    global _SWA_CACHE_FUSION_STATE
++    if _SWA_CACHE_FUSION_STATE is None:
++        _SWA_CACHE_FUSION_STATE = [
++            HAS_TRITON and get_current_hardware_profile().supports(HardwareCapability.DSV41_SWA_CACHE_FUSION)
++        ]
++    return _SWA_CACHE_FUSION_STATE[0]
+ 
+ 
+ @eager_break_during_capture
+@@ -424,6 +442,43 @@ class AscendDSAV41Impl:
+             and (metadata.num_prefills > 0 or metadata.num_decodes != metadata.num_reqs)
+         )
+ 
++    def _try_write_fused_swa_cache(self, attn, metadata, projected_kv, cos, sin) -> bool:
++        # Replicated PCP must gather through the baseline cache writer.
++        if (
++            not _swa_cache_fusion_available()
++            or metadata.global_metadata is not None
++            or getattr(attn, "packed_cache_ops", None) is not None
++            or projected_kv.ndim != 2
++            or projected_kv.shape[0] > MAX_FUSED_DSV41_SWA_TOKENS
++            or projected_kv.shape[1] != attn.head_dim
++        ):
++            return False
++        norm = attn.kv_norm
++        if getattr(norm, "bias_loaded", False):
++            return False
++        weight = getattr(norm, "weight", None)
++        eps = getattr(norm, "variance_epsilon", None)
++        if weight is None or eps is None:
++            return False
++
++        from vllm_ascend.ops.triton.dsv41_swa_cache import dsv41_rmsnorm_rope_cache
++
++        cache = attn.dsa_attn.swa_cache_layer.kv_cache
++        return dsv41_rmsnorm_rope_cache(
++            projected_kv, weight, cos, sin, cache, metadata.slot_mapping, eps, attn.nope_head_dim
++        )
++
++    def _write_projected_swa_cache(self, attn, metadata, projected_kv, cos, sin):
++        """Publish raw WKV output through the fused path or its baseline."""
++        if self._try_write_fused_swa_cache(attn, metadata, projected_kv, cos, sin):
++            return
++        value = attn.kv_norm(projected_kv).view(-1, 1, attn.head_dim)
++        self._apply_rotary(attn, value, cos, sin)
++        self._write_swa_cache(attn, metadata, value.squeeze(1))
++
++    def _project_and_write_swa_cache(self, attn, hidden_states, cos, sin, metadata):
++        self._write_projected_swa_cache(attn, metadata, attn.wkv(hidden_states), cos, sin)
++
+     @classmethod
+     def _project_kv(cls, attn, hidden_states, cos, sin):
+         kv = attn.kv_norm(attn.wkv(hidden_states)).view(-1, 1, attn.head_dim)
+@@ -434,8 +489,7 @@ class AscendDSAV41Impl:
+         if hidden_states.shape[0] == 0:
+             return
+         cos, sin = metadata.rope(attn.rotary_emb.layername, hidden_states.shape[0])
+-        kv = self._project_kv(attn, hidden_states, cos, sin)
+-        AscendDSAV41Impl._write_swa_cache(attn, metadata.swa, kv)
++        self._project_and_write_swa_cache(attn, hidden_states, cos, sin, metadata.swa)
+         if self.role.is_kv_source:
+             self._compress_and_write_caches(attn, hidden_states, cos, sin, metadata, metadata)
+ 
+@@ -465,12 +519,11 @@ class AscendDSAV41Impl:
+                     q = projection.matmul(*qr, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+                 else:
+                     q = attn.wq_b(qr).unflatten(-1, (-1, attn.head_dim))
+-                kv = self._project_kv(attn, hidden_states, cos, sin)
++                self._project_and_write_swa_cache(attn, hidden_states, cos, sin, local_metadata.swa)
+             else:
+                 q = qr = None
+-                kv = hidden_states.new_empty((0, attn.head_dim))
+-            # Empty PCP ranks still participate in the replicated-cache gather.
+-            self._write_swa_cache(attn, local_metadata.swa, kv)
++                # Empty PCP ranks still participate in the replicated-cache gather.
++                self._write_swa_cache(attn, local_metadata.swa, hidden_states.new_empty((0, attn.head_dim)))
+         prepared_indexer = None
+         if q is not None:
+             self._apply_rotary(attn, q, cos, sin)
+@@ -593,17 +646,18 @@ class AscendDSAV41Impl:
+         qr = attn.q_norm(q_a)
+         q_b_quant, q_b_scale = wq_b.quantize(qr)
+ 
+-        # Part 3: Q_b matmul (Cube) overlaps KV norm and RoPE (Vector).
++        # Part 3: Q_b matmul (Cube) overlaps fused KV prep/store (Vector).
+         # A5 prefill/mixed cache publication follows the stream join below.
+         write_cache_on_main = self._write_swa_cache_on_main_stream(attn, swa_metadata)
+         part3_start = main_stream.record_event()
+         main_stream.wait_event(kv_matmul_done)
+         with npu_stream_switch(aux_stream):
+             aux_stream.wait_event(part3_start)
+-            kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
+-            self._apply_rotary(attn, kv, cos, sin)
+             if not write_cache_on_main:
+-                self._write_swa_cache(attn, swa_metadata, kv.squeeze(1))
++                self._write_projected_swa_cache(attn, swa_metadata, kv, cos, sin)
++            else:
++                kv = attn.kv_norm(kv).view(-1, 1, attn.head_dim)
++                self._apply_rotary(attn, kv, cos, sin)
+         q = wq_b.matmul(q_b_quant, q_b_scale, bias=attn.wq_b.bias).unflatten(-1, (-1, attn.head_dim))
+         main_stream.wait_stream(aux_stream)
+         if write_cache_on_main:
+diff --git a/vllm_ascend/device/hardware_profile.py b/vllm_ascend/device/hardware_profile.py
+index df261eedd..9a3f5ada0 100644
+--- a/vllm_ascend/device/hardware_profile.py
++++ b/vllm_ascend/device/hardware_profile.py
+@@ -100,6 +100,9 @@ class HardwareCapability(Enum):
+     DSV4_COMPRESSED_CACHE = auto()
+     # Use the DeepSeek-V4.1 mixed-quant cache and packaged QLI/QSMLA ABI.
+     DSV41_PACKED_CACHE = auto()
++    # Fuse DeepSeek-V4.1 BF16 SWA RMSNorm, interleaved RoPE and strided
++    # paged-cache publication with the shared A2/A3 Triton kernel (upstream #21183).
++    DSV41_SWA_CACHE_FUSION = auto()
+     # Triton RMS/dot/gate/residual fusion for unrotated Engram inputs.
+     ENGRAM_UNROTATED_GATE = auto()
+     # Separate inverse-rotation MatMul followed by a chunked fused A3 gate.
+@@ -384,6 +387,7 @@ _STANDARD_CAPABILITIES = frozenset(
+         HardwareCapability.ATB_EXTENSIONS,
+         HardwareCapability.ATB_WARMUP,
+         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
++        HardwareCapability.DSV41_SWA_CACHE_FUSION,
+         HardwareCapability.FLA_GDN_PREFILL,
+         HardwareCapability.FLA_GDN_RECURRENT_FUSION,
+         HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
+diff --git a/vllm_ascend/ops/triton/dsv41_swa_cache.py b/vllm_ascend/ops/triton/dsv41_swa_cache.py
+new file mode 100644
+index 000000000..9827b3830
+--- /dev/null
++++ b/vllm_ascend/ops/triton/dsv41_swa_cache.py
+@@ -0,0 +1,149 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""DeepSeek-V4.1 SWA RMSNorm, partial RoPE and paged-cache store.
++
++The projection GEMM remains separate. Triton normalizes each WKV row,
++applies interleaved partial RoPE, and writes directly to the builder-prepared
++physical SWA cache coordinate. No intermediate KV tensor is materialized.
++"""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
++
++HEAD_DIM = 512
++ROPE_DIM = 64
++
++
++@triton.jit(do_not_specialize=["num_tokens"])
++def _dsv41_rmsnorm_rope_cache_persistent_kernel(
++    projected_kv,
++    norm_weight,
++    cos,
++    sin,
++    cache,
++    slot_mapping,
++    num_tokens,
++    KV_TOKEN_STRIDE: tl.constexpr,
++    COS_TOKEN_STRIDE: tl.constexpr,
++    SIN_TOKEN_STRIDE: tl.constexpr,
++    SLOT_TOKEN_STRIDE: tl.constexpr,
++    CACHE_BLOCK_STRIDE: tl.constexpr,
++    CACHE_TOKEN_STRIDE: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    ROPE_DIM: tl.constexpr,
++    EPS: tl.constexpr,
++):
++    nope_dim: tl.constexpr = HEAD_DIM - ROPE_DIM
++    dims = tl.arange(0, HEAD_DIM)
++    rotary_dims = tl.arange(0, ROPE_DIM)
++    weight = tl.load(norm_weight + dims).to(tl.float32)
++    for row_index in range(tl.program_id(0), num_tokens, tl.num_programs(0)):
++        token = row_index.to(tl.int64)
++        slot_row = slot_mapping + token * SLOT_TOKEN_STRIDE
++        block = tl.load(slot_row).to(tl.int64)
++        offset = tl.load(slot_row + 1).to(tl.int64)
++        valid = (block >= 0) & (offset >= 0)
++        cache_row = cache + tl.where(valid, block * CACHE_BLOCK_STRIDE + offset * CACHE_TOKEN_STRIDE, 0)
++
++        value = tl.load(projected_kv + token * KV_TOKEN_STRIDE + dims).to(tl.float32)
++        inverse_rms = tl.rsqrt(tl.sum(value * value, axis=0) / HEAD_DIM + EPS)
++        normalized = (value * inverse_rms * weight).to(tl.bfloat16)
++        rope_value = tl.load(projected_kv + token * KV_TOKEN_STRIDE + nope_dim + rotary_dims).to(tl.float32)
++        rope_weight = tl.load(norm_weight + nope_dim + rotary_dims).to(tl.float32)
++        rotary = (rope_value * inverse_rms * rope_weight).to(tl.bfloat16).to(tl.float32)
++        cos_value = tl.load(cos + token * COS_TOKEN_STRIDE + rotary_dims).to(tl.float32)
++        sin_value = tl.load(sin + token * SIN_TOKEN_STRIDE + rotary_dims).to(tl.float32)
++        partner = tl.gather(rotary, rotary_dims ^ 1, 0)
++        rotated = rotary * cos_value + partner * sin_value * tl.where(rotary_dims % 2 == 0, -1.0, 1.0)
++
++        tl.store(cache_row + dims, normalized, valid & (dims < nope_dim))
++        tl.store(cache_row + nope_dim + rotary_dims, rotated, valid)
++
++
++def dsv41_rmsnorm_rope_cache(
++    projected_kv: torch.Tensor,
++    norm_weight: torch.Tensor,
++    cos: torch.Tensor,
++    sin: torch.Tensor,
++    cache: torch.Tensor,
++    slot_mapping: torch.Tensor,
++    eps: float,
++    nope_dim: int,
++) -> bool:
++    """Write normalized and rotated KV in place, or return False for unsupported inputs.
++
++    Fusion supports 448 NoPE and 64 RoPE dimensions. The physical
++    ``[block, offset]`` coordinates must be in bounds and unique when valid.
++    A negative coordinate masks the entire store. The cache uses its actual
++    block and row strides. A valid empty batch succeeds without launching.
++    """
++    if (
++        nope_dim != HEAD_DIM - ROPE_DIM
++        or not isinstance(cache, torch.Tensor)
++        or cache.device.type != "npu"
++        or cache.dtype != torch.bfloat16
++        or cache.ndim != 4
++        or cache.shape[-2:] != (1, HEAD_DIM)
++        or cache.stride(-1) != 1
++    ):
++        return False
++
++    device = cache.device
++    if (
++        not isinstance(norm_weight, torch.Tensor)
++        or norm_weight.shape != (HEAD_DIM,)
++        or norm_weight.device != device
++        or not norm_weight.is_contiguous()
++        or projected_kv.ndim != 2
++        or projected_kv.dtype != torch.bfloat16
++        or projected_kv.device != device
++        or projected_kv.shape[1] != HEAD_DIM
++        or projected_kv.stride(1) != 1
++    ):
++        return False
++
++    num_tokens = projected_kv.shape[0]
++    for rotary in (cos, sin):
++        if (
++            rotary.ndim < 2
++            or rotary.shape[0] < num_tokens
++            or rotary.shape[-1] != ROPE_DIM
++            or rotary.stride(-1) != 1
++            or rotary.device != device
++        ):
++            return False
++    if (
++        slot_mapping.ndim != 2
++        or slot_mapping.shape[0] < num_tokens
++        or slot_mapping.shape[1] != 2
++        or slot_mapping.device != device
++        or slot_mapping.dtype not in (torch.int32, torch.int64)
++        or slot_mapping.stride(1) != 1
++    ):
++        return False
++
++    if num_tokens:
++        init_device_properties_triton()
++        programs = min(num_tokens, get_vectorcore_num())
++        _dsv41_rmsnorm_rope_cache_persistent_kernel[(programs,)](
++            projected_kv,
++            norm_weight,
++            cos,
++            sin,
++            cache.squeeze(-2),
++            slot_mapping,
++            num_tokens,
++            projected_kv.stride(0),
++            cos.stride(0),
++            sin.stride(0),
++            slot_mapping.stride(0),
++            cache.stride(0),
++            cache.stride(1),
++            HEAD_DIM,
++            ROPE_DIM,
++            eps,
++            enable_fp_fusion=False,
++        )
++    return True
